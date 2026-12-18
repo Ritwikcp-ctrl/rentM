@@ -1,0 +1,42 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build artifacts
+dist/
+build/
+.next/
+out/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Local SQLite databases & artifact storage
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+storage/
+
+# Go worker agent builds & local device credentials
+agent/bin/
+*.exe
+*.test
+credentials.json
+*.pem
+*.key
+
+# Logs & OS files
+logs/
+*.log
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
