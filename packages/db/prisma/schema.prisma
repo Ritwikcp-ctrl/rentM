@@ -1,0 +1,390 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// Core Identity & Profiles
+// ============================================================================
+
+enum UserRole {
+  CONSUMER
+  PROVIDER
+  ADMIN
+}
+
+model User {
+  id              String    @id @default(uuid())
+  email           String    @unique
+  passwordHash    String
+  displayName     String
+  role            UserRole  @default(CONSUMER)
+  isActive        Boolean   @default(true)
+  emailVerifiedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  providerProfile ProviderProfile?
+  consumerProfile ConsumerProfile?
+  wallet          Wallet?
+}
+
+model ProviderProfile {
+  id                 String   @id @default(uuid())
+  userId             String   @unique
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationName   String?
+  payoutDetails      Json?
+  reputationScore    Decimal  @default(5.0)
+  totalJobsCompleted Int      @default(0)
+  isVerified         Boolean  @default(false)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  workers Worker[]
+}
+
+model ConsumerProfile {
+  id                    String   @id @default(uuid())
+  userId                String   @unique
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organizationName      String?
+  defaultMaxHourlyCents Int?
+  totalJobsSubmitted    Int      @default(0)
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  jobs Job[]
+}
+
+// ============================================================================
+// Workers, Credentials, Hardware Inventory & Marketplace Offers
+// ============================================================================
+
+enum WorkerStatus {
+  PENDING_ENROLLMENT
+  ONLINE
+  OFFLINE
+  BUSY
+  DRAINING
+  SUSPENDED
+}
+
+model Worker {
+  id              String          @id @default(uuid())
+  providerId      String
+  provider        ProviderProfile @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  name            String
+  hostname        String?
+  os              String?
+  arch            String?
+  agentVersion    String?
+  status          WorkerStatus    @default(OFFLINE)
+  lastHeartbeatAt DateTime?
+  enrolledAt      DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  deviceCredential DeviceCredential?
+  hardwareSpec     HardwareSpec?
+  resourceOffers   ResourceOffer[]
+  assignments      JobAssignment[]
+
+  @@index([providerId])
+  @@index([status, lastHeartbeatAt])
+}
+
+model DeviceCredential {
+  id                  String    @id @default(uuid())
+  workerId            String    @unique
+  worker              Worker    @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  deviceId            String    @unique
+  secretHash          String
+  enrollmentTokenHash String?
+  enrollmentExpiresAt DateTime?
+  revokedAt           DateTime?
+  lastUsedAt          DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+}
+
+model HardwareSpec {
+  id                    String   @id @default(uuid())
+  workerId              String   @unique
+  worker                Worker   @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  cpuModel              String
+  cpuCores              Int
+  cpuThreads            Int
+  ramTotalMb            Int
+  ramAvailableMb        Int
+  diskTotalGb           Int
+  diskAvailableGb       Int
+  gpuCount              Int      @default(0)
+  gpuModel              String?
+  gpuVramMb             Int?
+  runtimeVersion        String?
+  supportsNvidiaRuntime Boolean  @default(false)
+  rawCapabilities       Json?
+  reportedAt            DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+}
+
+enum OfferStatus {
+  ACTIVE
+  PAUSED
+  ARCHIVED
+}
+
+model ResourceOffer {
+  id                String      @id @default(uuid())
+  workerId          String
+  worker            Worker      @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  title             String
+  description       String?
+  cpuCoresAllocated Int
+  ramMbAllocated    Int
+  diskGbAllocated   Int
+  gpuCountAllocated Int         @default(0)
+  pricePerHourCents Int
+  currency          String      @default("USD")
+  minDurationSec    Int         @default(60)
+  maxDurationSec    Int         @default(86400)
+  status            OfferStatus @default(ACTIVE)
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  jobs Job[]
+
+  @@index([workerId])
+  @@index([status, pricePerHourCents])
+}
+
+// ============================================================================
+// Wallets & Financial Transactions
+// ============================================================================
+
+enum TransactionType {
+  DEPOSIT
+  WITHDRAWAL
+  ESCROW_HOLD
+  ESCROW_RELEASE
+  JOB_PAYMENT
+  PROVIDER_PAYOUT
+  PLATFORM_FEE
+  REFUND
+  ADJUSTMENT
+}
+
+enum TransactionStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  REVERSED
+}
+
+model Wallet {
+  id             String   @id @default(uuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  currency       String   @default("USD")
+  availableCents BigInt   @default(0)
+  heldCents      BigInt   @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  transactions  Transaction[]
+  ledgerEntries LedgerEntry[]
+}
+
+model Transaction {
+  id                String            @id @default(uuid())
+  walletId          String
+  wallet            Wallet            @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  jobId             String?
+  job               Job?              @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  type              TransactionType
+  status            TransactionStatus @default(PENDING)
+  amountCents       BigInt
+  balanceAfterCents BigInt
+  idempotencyKey    String            @unique
+  referenceId       String?
+  description       String?
+  metadata          Json?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  ledgerEntries LedgerEntry[]
+
+  @@index([walletId, createdAt])
+  @@index([jobId])
+}
+
+// ============================================================================
+// Phase 4+ Jobs, Fencing Assignments, Artifacts & Double-Entry Billing
+// ============================================================================
+
+enum JobStatus {
+  PENDING
+  QUEUED
+  ASSIGNED
+  PREPARING
+  RUNNING
+  UPLOADING
+  COMPLETED
+  FAILED
+  CANCELLED
+  TIMED_OUT
+}
+
+enum AssignmentStatus {
+  OFFERED
+  LEASED
+  RUNNING
+  COMPLETED
+  FAILED
+  EXPIRED
+  REVOKED
+}
+
+enum ArtifactKind {
+  INPUT
+  OUTPUT
+  LOG
+}
+
+enum ArtifactStatus {
+  PENDING_UPLOAD
+  UPLOADED
+  FAILED
+  DELETED
+}
+
+enum LedgerEntryDirection {
+  DEBIT
+  CREDIT
+}
+
+enum LedgerAccountType {
+  CONSUMER_AVAILABLE
+  CONSUMER_ESCROW
+  PROVIDER_PAYABLE
+  PLATFORM_REVENUE
+  EXTERNAL_CLEARING
+}
+
+enum BillingStatus {
+  HELD
+  SETTLED
+  REFUNDED
+  DISPUTED
+}
+
+model Job {
+  id             String          @id @default(uuid())
+  consumerId     String
+  consumer       ConsumerProfile @relation(fields: [consumerId], references: [id], onDelete: Restrict)
+  offerId        String?
+  offer          ResourceOffer?  @relation(fields: [offerId], references: [id], onDelete: SetNull)
+  status         JobStatus       @default(PENDING)
+  imageRef       String
+  command        Json
+  envVars        Json?
+  cpuCoresLimit  Int
+  ramMbLimit     Int
+  diskGbLimit    Int
+  gpuCountLimit  Int             @default(0)
+  timeoutSec     Int             @default(3600)
+  maxBudgetCents BigInt
+  exitCode       Int?
+  outputSummary  String?
+  errorMessage   String?
+  queuedAt       DateTime?
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  assignments   JobAssignment[]
+  artifacts     JobArtifact[]
+  transactions  Transaction[]
+  billingRecord JobBillingRecord?
+
+  @@index([consumerId, status])
+  @@index([status, createdAt])
+}
+
+model JobAssignment {
+  id             String           @id @default(uuid())
+  jobId          String
+  job            Job              @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  workerId       String
+  worker         Worker           @relation(fields: [workerId], references: [id], onDelete: Restrict)
+  fencingToken   Int              @default(1)
+  status         AssignmentStatus @default(OFFERED)
+  leaseExpiresAt DateTime
+  claimedAt      DateTime?
+  completedAt    DateTime?
+  failureReason  String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  @@unique([jobId, fencingToken])
+  @@index([workerId, status])
+  @@index([status, leaseExpiresAt])
+}
+
+model JobArtifact {
+  id          String         @id @default(uuid())
+  jobId       String
+  job         Job            @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  kind        ArtifactKind
+  status      ArtifactStatus @default(PENDING_UPLOAD)
+  objectKey   String         @unique
+  bucket      String
+  fileName    String
+  contentType String?
+  sizeBytes   BigInt?
+  sha256      String?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  @@index([jobId, kind])
+}
+
+model LedgerEntry {
+  id            String               @id @default(uuid())
+  transactionId String
+  transaction   Transaction          @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  walletId      String?
+  wallet        Wallet?              @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  accountType   LedgerAccountType
+  direction     LedgerEntryDirection
+  amountCents   BigInt
+  currency      String               @default("USD")
+  entryGroupId  String
+  createdAt     DateTime             @default(now())
+
+  @@index([transactionId])
+  @@index([walletId, createdAt])
+  @@index([entryGroupId])
+}
+
+model JobBillingRecord {
+  id               String        @id @default(uuid())
+  jobId            String        @unique
+  job              Job           @relation(fields: [jobId], references: [id], onDelete: Restrict)
+  heldAmountCents  BigInt
+  billableSeconds  Int           @default(0)
+  hourlyRateCents  Int
+  grossAmountCents BigInt        @default(0)
+  platformFeeCents BigInt        @default(0)
+  providerNetCents BigInt        @default(0)
+  status           BillingStatus @default(HELD)
+  settledAt        DateTime?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+}
