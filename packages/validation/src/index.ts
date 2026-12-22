@@ -49,12 +49,15 @@ export const hardwareSpecInputSchema = z.object({
   gpuModel: z.string().trim().max(160).optional(),
   gpuVramMb: z.number().int().min(0).optional(),
   runtimeVersion: z.string().trim().max(64).optional(),
+  supportsGvisor: z.boolean().default(false),
   supportsNvidiaRuntime: z.boolean().default(false),
 });
 
 export const heartbeatSchema = z.object({
   status: z.enum(['ONLINE', 'BUSY', 'DRAINING']).default('ONLINE'),
   agentVersion: z.string().trim().min(1).max(32).optional(),
+  wgPublicKey: z.string().trim().min(32).max(128).optional(),
+  wgTunnelIp: z.string().trim().min(7).max(64).optional(),
   hardware: hardwareSpecInputSchema.optional(),
 });
 
@@ -99,20 +102,43 @@ export const depositSchema = z.object({
   description: z.string().trim().max(255).optional(),
 });
 
+export const createPaymentCheckoutSchema = z.object({
+  provider: z.enum(['STRIPE', 'RAZORPAY']),
+  amountCents: z.number().int().min(100).max(100_000_000),
+  idempotencyKey: z.string().trim().min(8).max(128),
+});
+
+export const paymentWebhookSchema = z.object({
+  provider: z.enum(['STRIPE', 'RAZORPAY']),
+  eventId: z.string().trim().min(6).max(128),
+  userId: z.string().uuid(),
+  amountCents: z.number().int().min(100).max(100_000_000),
+  status: z.enum(['succeeded', 'failed']),
+});
+
 // ============================================================================
 // Job Schemas
 // ============================================================================
 
+export const JOB_TYPES = ['OFFLINE_BATCH', 'DETERMINISTIC_COMPUTE', 'ARTIFACT_PIPELINE'] as const;
+
 export const createJobSchema = z.object({
-  offerId: z.string().uuid(),
+  offerId: z.string().uuid().optional(),
+  jobType: z.enum(JOB_TYPES).default('OFFLINE_BATCH'),
   imageRef: z.string().trim().min(1).max(255),
   command: z.array(z.string().min(1)).min(1).max(64),
   envVars: z.record(z.string(), z.string()).optional(),
+  egressAllowlist: z.array(z.string().trim().min(1).max(255)).max(32).default([]),
+  inputArtifactUris: z.array(z.string().trim().min(1).max(512)).max(32).default([]),
+  outputArtifactUris: z.array(z.string().trim().min(1).max(512)).max(32).default([]),
   cpuCoresLimit: z.number().int().min(1).max(1024),
   ramMbLimit: z.number().int().min(128),
   diskGbLimit: z.number().int().min(1),
+  pidsLimit: z.number().int().min(4).max(4096).default(64),
+  ioMaxBps: z.number().int().min(1_048_576).max(10_737_418_240).optional(),
   gpuCountLimit: z.number().int().min(0).max(64).default(0),
   timeoutSec: z.number().int().min(10).max(86400).default(3600),
+  deterministic: z.boolean().default(false),
   maxBudgetCents: z.number().int().min(1).max(100_000_000),
   idempotencyKey: z.string().trim().min(8).max(128),
 });
@@ -123,6 +149,8 @@ export const completeJobSchema = z.object({
   succeeded: z.boolean(),
   exitCode: z.number().int(),
   billableSeconds: z.number().int().min(0).max(604800),
+  outputSha256: z.string().trim().regex(/^[a-fA-F0-9]{64}$/).optional(),
+  runtimeUsed: z.string().trim().min(1).max(64).optional(),
   errorMessage: z.string().trim().max(2000).optional(),
   outputSummary: z.string().trim().max(5000).optional(),
 });
@@ -138,6 +166,79 @@ export const uploadArtifactSchema = z.object({
   contentBase64: z.string().min(1).max(7_000_000),
 });
 
+// ============================================================================
+// Disk Slice Schemas (Loopback ext4 + SFTP over WireGuard)
+// ============================================================================
+
+const SSH_PUBLIC_KEY_REGEX =
+  /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)\s+[A-Za-z0-9+/=]+(?:\s+[^\r\n]*)?$/;
+
+export const createDiskOfferSchema = z.object({
+  workerId: z.string().uuid(),
+  title: z.string().trim().min(3).max(120),
+  description: z.string().trim().max(1000).optional(),
+  diskGbAllocated: z.number().int().min(1).max(100_000),
+  pricePerHourCents: z.number().int().min(1).max(1_000_000),
+  minDurationSec: z.number().int().min(60).max(2_592_000).default(3600),
+  maxDurationSec: z.number().int().min(60).max(2_592_000).default(2_592_000),
+});
+
+export const updateDiskOfferSchema = z.object({
+  title: z.string().trim().min(3).max(120).optional(),
+  description: z.string().trim().max(1000).optional(),
+  pricePerHourCents: z.number().int().min(1).max(1_000_000).optional(),
+  status: z.enum(['ACTIVE', 'PAUSED', 'ARCHIVED']).optional(),
+});
+
+export const listDiskOffersQuerySchema = z.object({
+  minDiskGb: z.coerce.number().int().min(1).optional(),
+  maxPricePerHourCents: z.coerce.number().int().min(1).optional(),
+});
+
+export const createDiskLeaseSchema = z.object({
+  offerId: z.string().uuid(),
+  sizeGb: z.number().int().min(1).max(100_000),
+  durationSec: z.number().int().min(60).max(2_592_000).default(3600),
+  consumerPublicKey: z
+    .string()
+    .trim()
+    .min(32)
+    .max(2048)
+    .regex(SSH_PUBLIC_KEY_REGEX, 'Must be a valid OpenSSH public key (e.g. ssh-ed25519 ...)'),
+  maxBudgetCents: z.number().int().min(1).max(100_000_000),
+  idempotencyKey: z.string().trim().min(8).max(128),
+});
+
+export const reportDiskProvisionedSchema = z.object({
+  succeeded: z.boolean(),
+  sftpHost: z.string().trim().min(1).max(255).optional(),
+  sftpPort: z.number().int().min(1).max(65535).optional(),
+  sftpUsername: z.string().trim().min(1).max(64).optional(),
+  sftpRemotePath: z.string().trim().min(1).max(255).optional(),
+  loopbackPath: z.string().trim().min(1).max(255).optional(),
+  mountPath: z.string().trim().min(1).max(255).optional(),
+  quotaBytes: z.coerce.bigint().positive().optional(),
+  usedBytes: z.coerce.bigint().nonnegative().optional(),
+  errorMessage: z.string().trim().max(2000).optional(),
+});
+
+export const reportDiskUsageSchema = z.object({
+  usedBytes: z.coerce.bigint().nonnegative(),
+  quotaBytes: z.coerce.bigint().positive().optional(),
+});
+
+export const reportDiskReleasedSchema = z.object({
+  succeeded: z.boolean(),
+  errorMessage: z.string().trim().max(2000).optional(),
+});
+
+export type CreateDiskOfferInput = z.infer<typeof createDiskOfferSchema>;
+export type UpdateDiskOfferInput = z.infer<typeof updateDiskOfferSchema>;
+export type CreateDiskLeaseInput = z.infer<typeof createDiskLeaseSchema>;
+export type ReportDiskProvisionedInput = z.infer<typeof reportDiskProvisionedSchema>;
+export type ReportDiskUsageInput = z.infer<typeof reportDiskUsageSchema>;
+export type ReportDiskReleasedInput = z.infer<typeof reportDiskReleasedSchema>;
+
 export type RegisterInput = z.infer<typeof registerSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type CreateWorkerInput = z.infer<typeof createWorkerSchema>;
@@ -148,4 +249,6 @@ export type UpdateOfferInput = z.infer<typeof updateOfferSchema>;
 export type CreateJobInput = z.infer<typeof createJobSchema>;
 export type CompleteJobInput = z.infer<typeof completeJobSchema>;
 export type DepositInput = z.infer<typeof depositSchema>;
+export type CreatePaymentCheckoutInput = z.infer<typeof createPaymentCheckoutSchema>;
+export type PaymentWebhookInput = z.infer<typeof paymentWebhookSchema>;
 export type UploadArtifactInput = z.infer<typeof uploadArtifactSchema>;
