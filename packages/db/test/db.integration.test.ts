@@ -6,6 +6,7 @@ import {
   ArtifactStatus,
   AssignmentStatus,
   BillingStatus,
+  DiskSliceStatus,
   JobStatus,
   LedgerAccountType,
   LedgerEntryDirection,
@@ -49,6 +50,12 @@ describe('@compute/db Prisma ORM (SQLite) integration', () => {
       await prisma.job.deleteMany({ where: { id: createdJobId } });
     }
     if (createdUserIds.length > 0) {
+      await prisma.diskSliceLease.deleteMany({
+        where: { worker: { provider: { userId: { in: createdUserIds } } } },
+      });
+      await prisma.diskOffer.deleteMany({
+        where: { worker: { provider: { userId: { in: createdUserIds } } } },
+      });
       await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
     }
     await prisma.$disconnect();
@@ -327,5 +334,33 @@ describe('@compute/db Prisma ORM (SQLite) integration', () => {
       (err: unknown) =>
         err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002',
     );
+
+    // Verify DiskOffer & DiskSliceLease persistence
+    const diskOffer = await prisma.diskOffer.create({
+      data: {
+        workerId: worker.id,
+        title: '10 GB NVMe ext4 slice',
+        diskGbAllocated: 10,
+        pricePerHourCents: 25,
+        status: OfferStatus.ACTIVE,
+      },
+    });
+    const diskLease = await prisma.diskSliceLease.create({
+      data: {
+        consumerId: consumerUser.consumerProfile.id,
+        offerId: diskOffer.id,
+        workerId: worker.id,
+        status: DiskSliceStatus.PROVISIONING,
+        sizeGb: 10,
+        quotaBytes: 10n * 1024n * 1024n * 1024n,
+        consumerPublicKey: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnlyForDbTest consumer@test',
+        maxBudgetCents: 500n,
+        heldAmountCents: 500n,
+        hourlyRateCents: 25,
+        expiresAt: new Date(Date.now() + 3600_000),
+      },
+    });
+    assert.equal(diskLease.sizeGb, 10);
+    assert.equal(diskLease.status, DiskSliceStatus.PROVISIONING);
   });
 });

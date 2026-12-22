@@ -59,6 +59,7 @@ model ConsumerProfile {
   updatedAt             DateTime @updatedAt
 
   jobs Job[]
+  diskLeases DiskSliceLease[]
 }
 
 // ============================================================================
@@ -68,6 +69,7 @@ model ConsumerProfile {
 enum WorkerStatus {
   PENDING_ENROLLMENT
   ONLINE
+  DEGRADED
   OFFLINE
   BUSY
   DRAINING
@@ -75,24 +77,30 @@ enum WorkerStatus {
 }
 
 model Worker {
-  id              String          @id @default(uuid())
-  providerId      String
-  provider        ProviderProfile @relation(fields: [providerId], references: [id], onDelete: Cascade)
-  name            String
-  hostname        String?
-  os              String?
-  arch            String?
-  agentVersion    String?
-  status          WorkerStatus    @default(OFFLINE)
-  lastHeartbeatAt DateTime?
-  enrolledAt      DateTime?
-  createdAt       DateTime        @default(now())
-  updatedAt       DateTime        @updatedAt
+  id                String          @id @default(uuid())
+  providerId        String
+  provider          ProviderProfile @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  name              String
+  hostname          String?
+  os                String?
+  arch              String?
+  agentVersion      String?
+  status            WorkerStatus    @default(OFFLINE)
+  missedHeartbeats  Int             @default(0)
+  lastHeartbeatAt   DateTime?
+  enrolledAt        DateTime?
+  wgPublicKey       String?
+  wgTunnelIp        String?
+  wgLastHandshakeAt DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
 
   deviceCredential DeviceCredential?
   hardwareSpec     HardwareSpec?
   resourceOffers   ResourceOffer[]
   assignments      JobAssignment[]
+  diskOffers       DiskOffer[]
+  diskLeases       DiskSliceLease[]
 
   @@index([providerId])
   @@index([status, lastHeartbeatAt])
@@ -127,6 +135,7 @@ model HardwareSpec {
   gpuModel              String?
   gpuVramMb             Int?
   runtimeVersion        String?
+  supportsGvisor        Boolean  @default(false)
   supportsNvidiaRuntime Boolean  @default(false)
   rawCapabilities       Json?
   reportedAt            DateTime @default(now())
@@ -173,6 +182,7 @@ enum TransactionType {
   ESCROW_HOLD
   ESCROW_RELEASE
   JOB_PAYMENT
+  DISK_LEASE_PAYMENT
   PROVIDER_PAYOUT
   PLATFORM_FEE
   REFUND
@@ -206,6 +216,8 @@ model Transaction {
   wallet            Wallet            @relation(fields: [walletId], references: [id], onDelete: Restrict)
   jobId             String?
   job               Job?              @relation(fields: [jobId], references: [id], onDelete: SetNull)
+  diskLeaseId       String?
+  diskLease         DiskSliceLease?   @relation(fields: [diskLeaseId], references: [id], onDelete: SetNull)
   type              TransactionType
   status            TransactionStatus @default(PENDING)
   amountCents       BigInt
@@ -221,6 +233,7 @@ model Transaction {
 
   @@index([walletId, createdAt])
   @@index([jobId])
+  @@index([diskLeaseId])
 }
 
 // ============================================================================
@@ -284,29 +297,38 @@ enum BillingStatus {
 }
 
 model Job {
-  id             String          @id @default(uuid())
-  consumerId     String
-  consumer       ConsumerProfile @relation(fields: [consumerId], references: [id], onDelete: Restrict)
-  offerId        String?
-  offer          ResourceOffer?  @relation(fields: [offerId], references: [id], onDelete: SetNull)
-  status         JobStatus       @default(PENDING)
-  imageRef       String
-  command        Json
-  envVars        Json?
-  cpuCoresLimit  Int
-  ramMbLimit     Int
-  diskGbLimit    Int
-  gpuCountLimit  Int             @default(0)
-  timeoutSec     Int             @default(3600)
-  maxBudgetCents BigInt
-  exitCode       Int?
-  outputSummary  String?
-  errorMessage   String?
-  queuedAt       DateTime?
-  startedAt      DateTime?
-  finishedAt     DateTime?
-  createdAt      DateTime        @default(now())
-  updatedAt      DateTime        @updatedAt
+  id                   String          @id @default(uuid())
+  consumerId           String
+  consumer             ConsumerProfile @relation(fields: [consumerId], references: [id], onDelete: Restrict)
+  offerId              String?
+  offer                ResourceOffer?  @relation(fields: [offerId], references: [id], onDelete: SetNull)
+  status               JobStatus       @default(PENDING)
+  jobType              String          @default("OFFLINE_BATCH")
+  imageRef             String
+  command              Json
+  envVars              Json?
+  egressAllowlist      Json?
+  inputArtifactUris    Json?
+  outputArtifactUris   Json?
+  cpuCoresLimit        Int
+  ramMbLimit           Int
+  diskGbLimit          Int
+  pidsLimit            Int             @default(64)
+  ioMaxBps             Int?
+  gpuCountLimit        Int             @default(0)
+  timeoutSec           Int             @default(3600)
+  deterministic        Boolean         @default(false)
+  redundancyCount      Int             @default(1)
+  verifiedOutputSha256 String?
+  maxBudgetCents       BigInt
+  exitCode             Int?
+  outputSummary        String?
+  errorMessage         String?
+  queuedAt             DateTime?
+  startedAt            DateTime?
+  finishedAt           DateTime?
+  createdAt            DateTime        @default(now())
+  updatedAt            DateTime        @updatedAt
 
   assignments   JobAssignment[]
   artifacts     JobArtifact[]
@@ -318,19 +340,24 @@ model Job {
 }
 
 model JobAssignment {
-  id             String           @id @default(uuid())
-  jobId          String
-  job            Job              @relation(fields: [jobId], references: [id], onDelete: Cascade)
-  workerId       String
-  worker         Worker           @relation(fields: [workerId], references: [id], onDelete: Restrict)
-  fencingToken   Int              @default(1)
-  status         AssignmentStatus @default(OFFERED)
-  leaseExpiresAt DateTime
-  claimedAt      DateTime?
-  completedAt    DateTime?
-  failureReason  String?
-  createdAt      DateTime         @default(now())
-  updatedAt      DateTime         @updatedAt
+  id              String           @id @default(uuid())
+  jobId           String
+  job             Job              @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  workerId        String
+  worker          Worker           @relation(fields: [workerId], references: [id], onDelete: Restrict)
+  fencingToken    Int              @default(1)
+  status          AssignmentStatus @default(OFFERED)
+  leaseExpiresAt  DateTime
+  claimedAt       DateTime?
+  completedAt     DateTime?
+  exitCode        Int?
+  billableSeconds Int              @default(0)
+  outputSha256    String?
+  outputSummary   String?
+  runtimeUsed     String?
+  failureReason   String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
 
   @@unique([jobId, fencingToken])
   @@index([workerId, status])
@@ -387,4 +414,76 @@ model JobBillingRecord {
   settledAt        DateTime?
   createdAt        DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
+}
+
+// ============================================================================
+// Tier 1 MVP: Disk Slices (Loopback ext4 + SFTP over WireGuard)
+// ============================================================================
+
+enum DiskSliceStatus {
+  PROVISIONING
+  ACTIVE
+  RELEASING
+  TERMINATED
+  FAILED
+}
+
+model DiskOffer {
+  id                String      @id @default(uuid())
+  workerId          String
+  worker            Worker      @relation(fields: [workerId], references: [id], onDelete: Cascade)
+  title             String
+  description       String?
+  diskGbAllocated   Int
+  pricePerHourCents Int
+  currency          String      @default("USD")
+  minDurationSec    Int         @default(3600)
+  maxDurationSec    Int         @default(2592000)
+  status            OfferStatus @default(ACTIVE)
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  leases DiskSliceLease[]
+
+  @@index([workerId])
+  @@index([status, pricePerHourCents])
+}
+
+model DiskSliceLease {
+  id                String          @id @default(uuid())
+  consumerId        String
+  consumer          ConsumerProfile @relation(fields: [consumerId], references: [id], onDelete: Restrict)
+  offerId           String
+  offer             DiskOffer       @relation(fields: [offerId], references: [id], onDelete: Restrict)
+  workerId          String
+  worker            Worker          @relation(fields: [workerId], references: [id], onDelete: Restrict)
+  status            DiskSliceStatus @default(PROVISIONING)
+  sizeGb            Int
+  quotaBytes        BigInt
+  usedBytes         BigInt          @default(0)
+  consumerPublicKey String
+  sftpHost          String?
+  sftpPort          Int?
+  sftpUsername      String?
+  sftpRemotePath    String?
+  loopbackPath      String?
+  mountPath         String?
+  maxBudgetCents    BigInt
+  heldAmountCents   BigInt
+  hourlyRateCents   Int
+  grossAmountCents  BigInt          @default(0)
+  platformFeeCents  BigInt          @default(0)
+  providerNetCents  BigInt          @default(0)
+  billingStatus     BillingStatus   @default(HELD)
+  errorMessage      String?
+  provisionedAt     DateTime?
+  terminatedAt      DateTime?
+  expiresAt         DateTime
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  transactions Transaction[]
+
+  @@index([consumerId, status])
+  @@index([workerId, status])
 }
