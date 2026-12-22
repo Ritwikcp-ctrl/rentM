@@ -49,6 +49,7 @@ export interface HardwareSpecDto {
   gpuModel: string | null;
   gpuVramMb: number | null;
   runtimeVersion: string | null;
+  supportsGvisor: boolean;
   reportedAt: string;
 }
 
@@ -56,12 +57,72 @@ export interface WorkerSummaryDto {
   id: string;
   name: string;
   status: string;
+  missedHeartbeats: number;
   os: string | null;
   arch: string | null;
   agentVersion: string | null;
   lastHeartbeatAt: string | null;
   enrolledAt: string | null;
+  wgPublicKey: string | null;
+  wgTunnelIp: string | null;
+  wgLastHandshakeAt: string | null;
   hardwareSpec?: HardwareSpecDto | null;
+}
+
+export type DiskSliceStatusName =
+  | 'PROVISIONING'
+  | 'ACTIVE'
+  | 'RELEASING'
+  | 'TERMINATED'
+  | 'FAILED';
+
+export interface DiskOfferDto {
+  id: string;
+  workerId: string;
+  title: string;
+  description: string | null;
+  diskGbAllocated: number;
+  pricePerHourCents: number;
+  currency: string;
+  minDurationSec: number;
+  maxDurationSec: number;
+  status: string;
+}
+
+export interface DiskSliceLeaseDto {
+  id: string;
+  consumerId: string;
+  offerId: string;
+  workerId: string;
+  status: DiskSliceStatusName;
+  sizeGb: number;
+  quotaBytes: string;
+  usedBytes: string;
+  sftpHost: string | null;
+  sftpPort: number | null;
+  sftpUsername: string | null;
+  sftpRemotePath: string | null;
+  maxBudgetCents: string;
+  heldAmountCents: string;
+  grossAmountCents: string;
+  platformFeeCents: string;
+  providerNetCents: string;
+  billingStatus: string;
+  errorMessage: string | null;
+  provisionedAt: string | null;
+  terminatedAt: string | null;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface PendingDiskSliceCommandDto {
+  leaseId: string;
+  action: 'PROVISION' | 'RELEASE';
+  sizeGb: number;
+  quotaBytes: string;
+  consumerPublicKey: string;
+  wgTunnelIp: string | null;
+  expiresAt: string;
 }
 
 export interface ResourceOfferDto {
@@ -92,13 +153,22 @@ export interface JobDto {
   consumerId: string;
   offerId: string | null;
   status: string;
+  jobType: string;
   imageRef: string;
   command: string[];
+  egressAllowlist: string[];
+  inputArtifactUris: string[];
+  outputArtifactUris: string[];
   cpuCoresLimit: number;
   ramMbLimit: number;
   diskGbLimit: number;
+  pidsLimit: number;
+  ioMaxBps: number | null;
   gpuCountLimit: number;
   timeoutSec: number;
+  deterministic: boolean;
+  redundancyCount: number;
+  verifiedOutputSha256: string | null;
   maxBudgetCents: string;
   exitCode: number | null;
   outputSummary: string | null;
@@ -127,6 +197,8 @@ export interface JobDetailDto extends JobDto {
     fencingToken: number;
     status: string;
     leaseExpiresAt: string;
+    outputSha256: string | null;
+    runtimeUsed: string | null;
   }>;
   billing: {
     heldAmountCents: string;
