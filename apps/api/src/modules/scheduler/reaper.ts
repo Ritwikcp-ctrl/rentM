@@ -1,48 +1,75 @@
-import { AssignmentStatus, JobStatus, WorkerStatus, prisma } from '@compute/db';
+import { AssignmentStatus, DiskSliceStatus, JobStatus, WorkerStatus, prisma } from '@compute/db';
 
 export interface ReapResult {
+  degradedWorkers: number;
   offlinedWorkers: number;
   expiredAssignments: number;
+  requeuedJobs: number;
+  expiredDiskLeases: number;
 }
 
 /**
- * Mark workers whose last heartbeat exceeded the offline threshold as OFFLINE
- * and expire stale job assignments so jobs can be rescheduled.
+ * Mark workers that miss >= maxMissedHeartbeats (default 3) as DEGRADED,
+ * expire their active assignments so interrupted jobs are re-dispatched to healthy
+ * workers without hanging, and mark expired disk leases as RELEASING.
  */
 export async function reapStaleWorkersAndLeases(
   offlineThresholdSec: number,
   now = new Date(),
+  heartbeatIntervalSec = Math.max(1, Math.floor(offlineThresholdSec / 3)),
+  maxMissedHeartbeats = 3,
 ): Promise<ReapResult> {
-  const cutoff = new Date(now.getTime() - offlineThresholdSec * 1000);
+  const degradedCutoff = new Date(now.getTime() - heartbeatIntervalSec * maxMissedHeartbeats * 1000);
 
-  const offlined = await prisma.worker.updateMany({
+  const staleWorkers = await prisma.worker.findMany({
     where: {
       status: { in: [WorkerStatus.ONLINE, WorkerStatus.BUSY] },
-      OR: [{ lastHeartbeatAt: null }, { lastHeartbeatAt: { lt: cutoff } }],
+      OR: [{ lastHeartbeatAt: null }, { lastHeartbeatAt: { lt: degradedCutoff } }],
     },
-    data: {
-      status: WorkerStatus.OFFLINE,
-    },
+    select: { id: true, lastHeartbeatAt: true },
   });
+
+  const degradedWorkerIds: string[] = [];
+  for (const w of staleWorkers) {
+    const missed = w.lastHeartbeatAt
+      ? Math.max(
+          maxMissedHeartbeats,
+          Math.floor((now.getTime() - w.lastHeartbeatAt.getTime()) / (heartbeatIntervalSec * 1000)),
+        )
+      : maxMissedHeartbeats;
+
+    await prisma.worker.update({
+      where: { id: w.id },
+      data: {
+        status: WorkerStatus.DEGRADED,
+        missedHeartbeats: missed,
+      },
+    });
+    degradedWorkerIds.push(w.id);
+  }
 
   const staleAssignments = await prisma.jobAssignment.findMany({
     where: {
       status: { in: [AssignmentStatus.OFFERED, AssignmentStatus.LEASED, AssignmentStatus.RUNNING] },
-      leaseExpiresAt: { lt: now },
+      OR: [
+        { leaseExpiresAt: { lt: now } },
+        ...(degradedWorkerIds.length > 0 ? [{ workerId: { in: degradedWorkerIds } }] : []),
+      ],
     },
     select: { id: true, jobId: true },
   });
 
+  let requeuedJobs = 0;
   if (staleAssignments.length > 0) {
     const assignmentIds = staleAssignments.map((a) => a.id);
-    const jobIds = staleAssignments.map((a) => a.jobId);
+    const jobIds = Array.from(new Set(staleAssignments.map((a) => a.jobId)));
 
-    await prisma.$transaction([
+    const [, requeued] = await prisma.$transaction([
       prisma.jobAssignment.updateMany({
         where: { id: { in: assignmentIds } },
         data: {
           status: AssignmentStatus.EXPIRED,
-          failureReason: 'Worker lease expired before completion',
+          failureReason: 'Worker marked DEGRADED after missed heartbeats or lease expiry',
         },
       }),
       prisma.job.updateMany({
@@ -55,10 +82,25 @@ export async function reapStaleWorkersAndLeases(
         },
       }),
     ]);
+    requeuedJobs = requeued.count;
   }
 
+  const expiredDisk = await prisma.diskSliceLease.updateMany({
+    where: {
+      status: DiskSliceStatus.ACTIVE,
+      expiresAt: { lt: now },
+    },
+    data: {
+      status: DiskSliceStatus.RELEASING,
+      terminatedAt: now,
+    },
+  });
+
   return {
-    offlinedWorkers: offlined.count,
+    degradedWorkers: degradedWorkerIds.length,
+    offlinedWorkers: degradedWorkerIds.length,
     expiredAssignments: staleAssignments.length,
+    requeuedJobs,
+    expiredDiskLeases: expiredDisk.count,
   };
 }

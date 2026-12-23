@@ -12,11 +12,15 @@ function toWorkerSummaryDto(worker: {
   id: string;
   name: string;
   status: WorkerStatus;
+  missedHeartbeats: number;
   os: string | null;
   arch: string | null;
   agentVersion: string | null;
   lastHeartbeatAt: Date | null;
   enrolledAt: Date | null;
+  wgPublicKey: string | null;
+  wgTunnelIp: string | null;
+  wgLastHandshakeAt: Date | null;
   hardwareSpec?: {
     cpuModel: string;
     cpuCores: number;
@@ -29,6 +33,7 @@ function toWorkerSummaryDto(worker: {
     gpuModel: string | null;
     gpuVramMb: number | null;
     runtimeVersion: string | null;
+    supportsGvisor: boolean;
     reportedAt: Date;
   } | null;
 }): WorkerSummaryDto {
@@ -45,6 +50,7 @@ function toWorkerSummaryDto(worker: {
         gpuModel: worker.hardwareSpec.gpuModel,
         gpuVramMb: worker.hardwareSpec.gpuVramMb,
         runtimeVersion: worker.hardwareSpec.runtimeVersion,
+        supportsGvisor: worker.hardwareSpec.supportsGvisor,
         reportedAt: worker.hardwareSpec.reportedAt.toISOString(),
       }
     : null;
@@ -53,11 +59,15 @@ function toWorkerSummaryDto(worker: {
     id: worker.id,
     name: worker.name,
     status: worker.status,
+    missedHeartbeats: worker.missedHeartbeats,
     os: worker.os,
     arch: worker.arch,
     agentVersion: worker.agentVersion,
     lastHeartbeatAt: worker.lastHeartbeatAt?.toISOString() ?? null,
     enrolledAt: worker.enrolledAt?.toISOString() ?? null,
+    wgPublicKey: worker.wgPublicKey,
+    wgTunnelIp: worker.wgTunnelIp,
+    wgLastHandshakeAt: worker.wgLastHandshakeAt?.toISOString() ?? null,
     hardwareSpec: hw,
   };
 }
@@ -231,6 +241,7 @@ export function createWorkersRouter(config: AppConfig): Router {
               gpuModel: hw.gpuModel ?? null,
               gpuVramMb: hw.gpuVramMb ?? null,
               runtimeVersion: hw.runtimeVersion ?? null,
+              supportsGvisor: hw.supportsGvisor,
               supportsNvidiaRuntime: hw.supportsNvidiaRuntime,
               reportedAt: now,
             },
@@ -246,6 +257,7 @@ export function createWorkersRouter(config: AppConfig): Router {
               gpuModel: hw.gpuModel ?? null,
               gpuVramMb: hw.gpuVramMb ?? null,
               runtimeVersion: hw.runtimeVersion ?? null,
+              supportsGvisor: hw.supportsGvisor,
               supportsNvidiaRuntime: hw.supportsNvidiaRuntime,
               reportedAt: now,
             },
@@ -256,8 +268,13 @@ export function createWorkersRouter(config: AppConfig): Router {
           where: { id: device.workerId },
           data: {
             status: statusMap[input.status],
+            missedHeartbeats: 0,
             lastHeartbeatAt: now,
             ...(input.agentVersion !== undefined ? { agentVersion: input.agentVersion } : {}),
+            ...(input.wgPublicKey !== undefined ? { wgPublicKey: input.wgPublicKey } : {}),
+            ...(input.wgTunnelIp !== undefined
+              ? { wgTunnelIp: input.wgTunnelIp, wgLastHandshakeAt: now }
+              : {}),
           },
         });
       });
