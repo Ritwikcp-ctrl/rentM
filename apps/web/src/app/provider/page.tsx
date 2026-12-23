@@ -2,14 +2,17 @@
 
 import Link from 'next/link';
 import React, { useCallback, useEffect, useState } from 'react';
-import type { ResourceOfferDto, WorkerSummaryDto } from '@compute/shared-types';
+import type { DiskOfferDto, ResourceOfferDto, WorkerSummaryDto } from '@compute/shared-types';
 import { StatusBadge } from '../../components/StatusBadge';
 import {
   ApiClientError,
+  createDiskOffer,
   createOffer,
+  listMyDiskOffers,
   listMyOffers,
   listWorkers,
   registerWorker,
+  updateDiskOffer,
   updateOffer,
 } from '../../lib/api-client';
 import { useAuth } from '../../lib/auth-context';
@@ -19,16 +22,20 @@ export default function ProviderConsolePage(): React.JSX.Element {
   const { user, accessToken, wallet, refreshWallet } = useAuth();
   const [workers, setWorkers] = useState<WorkerSummaryDto[]>([]);
   const [offers, setOffers] = useState<ResourceOfferDto[]>([]);
+  const [diskOffers, setDiskOffers] = useState<DiskOfferDto[]>([]);
   const [workerName, setWorkerName] = useState('');
   const [enrollmentToken, setEnrollmentToken] = useState<string | null>(null);
 
   const [selectedWorkerId, setSelectedWorkerId] = useState('');
-  const [offerTitle, setOfferTitle] = useState('Dev Compute Node');
+  const [offerTitle, setOfferTitle] = useState('CPU/RAM Compute Node');
   const [cpuCores, setCpuCores] = useState('4');
   const [ramMb, setRamMb] = useState('8192');
   const [diskGb, setDiskGb] = useState('50');
-  const [gpuCount, setGpuCount] = useState('0');
   const [priceDollars, setPriceDollars] = useState('2.50');
+
+  const [diskOfferTitle, setDiskOfferTitle] = useState('10 GB ext4 SFTP Slice');
+  const [diskSliceGb, setDiskSliceGb] = useState('10');
+  const [diskPriceDollars, setDiskPriceDollars] = useState('0.25');
 
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -38,12 +45,14 @@ export default function ProviderConsolePage(): React.JSX.Element {
       return;
     }
     try {
-      const [workerRows, offerRows] = await Promise.all([
+      const [workerRows, offerRows, diskOfferRows] = await Promise.all([
         listWorkers(accessToken),
         listMyOffers(accessToken),
+        listMyDiskOffers(accessToken),
       ]);
       setWorkers(workerRows);
       setOffers(offerRows);
+      setDiskOffers(diskOfferRows);
       if (workerRows[0] && !selectedWorkerId) {
         setSelectedWorkerId(workerRows[0].id);
       }
@@ -89,15 +98,40 @@ export default function ProviderConsolePage(): React.JSX.Element {
         cpuCoresAllocated: Number.parseInt(cpuCores, 10),
         ramMbAllocated: Number.parseInt(ramMb, 10),
         diskGbAllocated: Number.parseInt(diskGb, 10),
-        gpuCountAllocated: Number.parseInt(gpuCount, 10),
+        gpuCountAllocated: 0,
         pricePerHourCents: Math.round(Number.parseFloat(priceDollars) * 100),
         minDurationSec: 60,
         maxDurationSec: 86400,
       });
-      setMessage(`Published offer "${offer.title}" (${formatCents(offer.pricePerHourCents)}/hr).`);
+      setMessage(`Published compute offer "${offer.title}" (${formatCents(offer.pricePerHourCents)}/hr).`);
       await loadConsole();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Failed to publish offer');
+    }
+  }
+
+  async function handleCreateDiskOffer(e: React.FormEvent): Promise<void> {
+    e.preventDefault();
+    if (!accessToken || !selectedWorkerId) {
+      return;
+    }
+    setError(null);
+    setMessage(null);
+    try {
+      const offer = await createDiskOffer(accessToken, {
+        workerId: selectedWorkerId,
+        title: diskOfferTitle.trim(),
+        diskGbAllocated: Number.parseInt(diskSliceGb, 10),
+        pricePerHourCents: Math.round(Number.parseFloat(diskPriceDollars) * 100),
+        minDurationSec: 3600,
+        maxDurationSec: 2592000,
+      });
+      setMessage(
+        `Published disk-slice offer "${offer.title}" (${offer.diskGbAllocated} GB at ${formatCents(offer.pricePerHourCents)}/hr).`,
+      );
+      await loadConsole();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Failed to publish disk offer');
     }
   }
 
@@ -117,12 +151,28 @@ export default function ProviderConsolePage(): React.JSX.Element {
     }
   }
 
+  async function handleToggleDiskOfferStatus(
+    offerId: string,
+    nextStatus: 'ACTIVE' | 'PAUSED' | 'ARCHIVED',
+  ): Promise<void> {
+    if (!accessToken) {
+      return;
+    }
+    setError(null);
+    try {
+      await updateDiskOffer(accessToken, offerId, { status: nextStatus });
+      await loadConsole();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Failed to update disk offer');
+    }
+  }
+
   if (!user || user.role !== 'PROVIDER') {
     return (
       <div className="rounded-xl border border-slate-800 bg-surface-900 p-8 text-center">
         <p className="text-base font-medium text-white">Provider access required</p>
         <p className="mt-1 text-sm text-slate-400">
-          Sign in with a Provider account to enroll workers and publish compute offers.
+          Sign in with a Provider account to enroll workers and publish disk or compute offers.
         </p>
         <Link
           href="/auth"
@@ -140,7 +190,8 @@ export default function ProviderConsolePage(): React.JSX.Element {
         <div>
           <h1 className="text-2xl font-bold text-white">Provider Console</h1>
           <p className="text-sm text-slate-400">
-            Enroll worker machines, monitor hardware heartbeats, and manage resource offers.
+            Enroll worker nodes, monitor WireGuard heartbeats, and publish disk-slice or CPU/RAM
+            offers.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -171,7 +222,7 @@ export default function ProviderConsolePage(): React.JSX.Element {
         </p>
       )}
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <section className="rounded-xl border border-slate-800 bg-surface-900 p-5">
           <h2 className="text-base font-semibold text-white">1. Register Worker Node</h2>
           <form onSubmit={(e) => void handleCreateWorker(e)} className="mt-4 flex gap-2">
@@ -180,7 +231,7 @@ export default function ProviderConsolePage(): React.JSX.Element {
               minLength={2}
               value={workerName}
               onChange={(e) => setWorkerName(e.target.value)}
-              placeholder="e.g. workstation-01"
+              placeholder="e.g. storage-node-01"
               className="flex-1 rounded-md border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-white outline-none focus:border-emerald-500"
             />
             <button
@@ -204,37 +255,83 @@ export default function ProviderConsolePage(): React.JSX.Element {
         </section>
 
         <section className="rounded-xl border border-slate-800 bg-surface-900 p-5">
-          <h2 className="text-base font-semibold text-white">2. Publish Marketplace Offer</h2>
-          <form onSubmit={(e) => void handleCreateOffer(e)} className="mt-4 space-y-3">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <h2 className="text-base font-semibold text-white">2. Publish Disk Slice Offer</h2>
+          <form onSubmit={(e) => void handleCreateDiskOffer(e)} className="mt-4 space-y-3">
+            <label className="block space-y-1 text-xs text-slate-300">
+              <span>Target Worker</span>
+              <select
+                required
+                value={selectedWorkerId}
+                onChange={(e) => setSelectedWorkerId(e.target.value)}
+                className="w-full rounded-md border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-white"
+              >
+                <option value="">Select worker...</option>
+                {workers.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name} ({w.status})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="block space-y-1 text-xs text-slate-300">
+              <span>Disk Offer Title</span>
+              <input
+                required
+                value={diskOfferTitle}
+                onChange={(e) => setDiskOfferTitle(e.target.value)}
+                className="w-full rounded-md border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-white"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1 text-xs text-slate-300">
-                <span>Target Worker</span>
-                <select
-                  required
-                  value={selectedWorkerId}
-                  onChange={(e) => setSelectedWorkerId(e.target.value)}
-                  className="w-full rounded-md border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-white"
-                >
-                  <option value="">Select worker...</option>
-                  {workers.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name} ({w.status})
-                    </option>
-                  ))}
-                </select>
+                <span>Capacity (GB)</span>
+                <input
+                  type="number"
+                  min="1"
+                  value={diskSliceGb}
+                  onChange={(e) => setDiskSliceGb(e.target.value)}
+                  className="w-full rounded-md border border-slate-700 bg-surface-950 px-2.5 py-1.5 font-mono text-sm text-white"
+                />
               </label>
               <label className="space-y-1 text-xs text-slate-300">
-                <span>Offer Title</span>
+                <span>$/hr</span>
                 <input
-                  required
-                  value={offerTitle}
-                  onChange={(e) => setOfferTitle(e.target.value)}
-                  className="w-full rounded-md border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-white"
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  value={diskPriceDollars}
+                  onChange={(e) => setDiskPriceDollars(e.target.value)}
+                  className="w-full rounded-md border border-slate-700 bg-surface-950 px-2.5 py-1.5 font-mono text-sm text-white"
                 />
               </label>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+            <button
+              type="submit"
+              disabled={!selectedWorkerId}
+              className="rounded-md bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+            >
+              Publish Disk Offer
+            </button>
+          </form>
+        </section>
+
+        <section className="rounded-xl border border-slate-800 bg-surface-900 p-5">
+          <h2 className="text-base font-semibold text-white">3. Publish CPU/RAM Offer</h2>
+          <form onSubmit={(e) => void handleCreateOffer(e)} className="mt-4 space-y-3">
+            <label className="block space-y-1 text-xs text-slate-300">
+              <span>Offer Title</span>
+              <input
+                required
+                value={offerTitle}
+                onChange={(e) => setOfferTitle(e.target.value)}
+                className="w-full rounded-md border border-slate-700 bg-surface-950 px-3 py-2 text-sm text-white"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-3">
               <label className="space-y-1 text-xs text-slate-300">
                 <span>CPU</span>
                 <input
@@ -266,16 +363,6 @@ export default function ProviderConsolePage(): React.JSX.Element {
                 />
               </label>
               <label className="space-y-1 text-xs text-slate-300">
-                <span>GPUs</span>
-                <input
-                  type="number"
-                  min="0"
-                  value={gpuCount}
-                  onChange={(e) => setGpuCount(e.target.value)}
-                  className="w-full rounded-md border border-slate-700 bg-surface-950 px-2.5 py-1.5 font-mono text-sm text-white"
-                />
-              </label>
-              <label className="space-y-1 text-xs text-slate-300">
                 <span>$/hr</span>
                 <input
                   type="number"
@@ -293,7 +380,7 @@ export default function ProviderConsolePage(): React.JSX.Element {
               disabled={!selectedWorkerId}
               className="rounded-md bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
             >
-              Publish Offer
+              Publish Compute Offer
             </button>
           </form>
         </section>
@@ -307,7 +394,7 @@ export default function ProviderConsolePage(): React.JSX.Element {
               <tr>
                 <th className="px-4 py-3">Name</th>
                 <th className="px-4 py-3">Status</th>
-                <th className="px-4 py-3">Platform</th>
+                <th className="px-4 py-3">WireGuard Tunnel</th>
                 <th className="px-4 py-3">Reported Hardware</th>
                 <th className="px-4 py-3">Last Heartbeat</th>
               </tr>
@@ -318,17 +405,16 @@ export default function ProviderConsolePage(): React.JSX.Element {
                   <td className="px-4 py-3 font-sans font-medium">{worker.name}</td>
                   <td className="px-4 py-3">
                     <StatusBadge status={worker.status} />
+                    {worker.missedHeartbeats > 0 && (
+                      <span className="ml-2 text-rose-300">({worker.missedHeartbeats} missed)</span>
+                    )}
                   </td>
-                  <td className="px-4 py-3">
-                    {worker.os ? `${worker.os}/${worker.arch ?? ''}` : '—'}
+                  <td className="px-4 py-3 text-slate-300">
+                    {worker.wgTunnelIp ?? 'Not reported'}
                   </td>
                   <td className="px-4 py-3">
                     {worker.hardwareSpec
-                      ? `${worker.hardwareSpec.cpuCores}c · ${formatRamMb(worker.hardwareSpec.ramTotalMb)} · ${worker.hardwareSpec.diskAvailableGb}GB free${
-                          worker.hardwareSpec.gpuCount > 0
-                            ? ` · ${worker.hardwareSpec.gpuCount}x ${worker.hardwareSpec.gpuModel ?? 'GPU'}`
-                            : ''
-                        }`
+                      ? `${worker.hardwareSpec.cpuCores}c · ${formatRamMb(worker.hardwareSpec.ramTotalMb)} · ${worker.hardwareSpec.diskAvailableGb}GB free · ${worker.hardwareSpec.supportsGvisor ? 'gVisor' : 'no-runsc'}`
                       : 'Awaiting heartbeat'}
                   </td>
                   <td className="px-4 py-3 text-slate-400">
@@ -349,7 +435,76 @@ export default function ProviderConsolePage(): React.JSX.Element {
       </section>
 
       <section className="space-y-3">
-        <h2 className="text-lg font-semibold text-white">Your Resource Offers</h2>
+        <h2 className="text-lg font-semibold text-white">Your Disk Slice Offers</h2>
+        <div className="overflow-x-auto rounded-xl border border-slate-800 bg-surface-900">
+          <table className="w-full text-left text-xs">
+            <thead className="border-b border-slate-800 text-slate-400">
+              <tr>
+                <th className="px-4 py-3">Title</th>
+                <th className="px-4 py-3">Capacity</th>
+                <th className="px-4 py-3">Price</th>
+                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70 font-mono">
+              {diskOffers.map((offer) => (
+                <tr key={offer.id} className="text-slate-200">
+                  <td className="px-4 py-3 font-sans font-medium">{offer.title}</td>
+                  <td className="px-4 py-3">{offer.diskGbAllocated} GB ext4</td>
+                  <td className="px-4 py-3 text-emerald-300">
+                    {formatCents(offer.pricePerHourCents)}/hr
+                  </td>
+                  <td className="px-4 py-3">
+                    <StatusBadge status={offer.status} />
+                  </td>
+                  <td className="px-4 py-3 text-right font-sans">
+                    <div className="flex justify-end gap-2">
+                      {offer.status === 'ACTIVE' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleDiskOfferStatus(offer.id, 'PAUSED')}
+                          className="rounded border border-amber-500/40 px-2.5 py-1 text-xs text-amber-300 hover:bg-amber-500/10"
+                        >
+                          Pause
+                        </button>
+                      )}
+                      {offer.status === 'PAUSED' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleDiskOfferStatus(offer.id, 'ACTIVE')}
+                          className="rounded border border-emerald-500/40 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/10"
+                        >
+                          Activate
+                        </button>
+                      )}
+                      {offer.status !== 'ARCHIVED' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleDiskOfferStatus(offer.id, 'ARCHIVED')}
+                          className="rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-400 hover:bg-surface-800"
+                        >
+                          Archive
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {diskOffers.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-6 text-center text-slate-400">
+                    No disk slice offers published yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section className="space-y-3">
+        <h2 className="text-lg font-semibold text-white">Your Compute Offers</h2>
         <div className="overflow-x-auto rounded-xl border border-slate-800 bg-surface-900">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-800 text-slate-400">
@@ -367,7 +522,7 @@ export default function ProviderConsolePage(): React.JSX.Element {
                   <td className="px-4 py-3 font-sans font-medium">{offer.title}</td>
                   <td className="px-4 py-3">
                     {offer.cpuCoresAllocated}c · {formatRamMb(offer.ramMbAllocated)} ·{' '}
-                    {offer.diskGbAllocated}GB · {offer.gpuCountAllocated} GPU
+                    {offer.diskGbAllocated}GB
                   </td>
                   <td className="px-4 py-3 text-emerald-300">
                     {formatCents(offer.pricePerHourCents)}/hr
@@ -411,7 +566,7 @@ export default function ProviderConsolePage(): React.JSX.Element {
               {offers.length === 0 && (
                 <tr>
                   <td colSpan={5} className="px-4 py-6 text-center text-slate-400">
-                    No offers published yet.
+                    No compute offers published yet.
                   </td>
                 </tr>
               )}

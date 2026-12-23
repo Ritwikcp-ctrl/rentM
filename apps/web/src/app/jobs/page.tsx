@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import React, { useCallback, useEffect, useState } from 'react';
-import type { JobDetailDto, JobDto } from '@compute/shared-types';
+import type { DiskSliceLeaseDto, JobDetailDto, JobDto } from '@compute/shared-types';
 import { StatusBadge } from '../../components/StatusBadge';
 import {
   ApiClientError,
@@ -10,16 +10,19 @@ import {
   depositFunds,
   downloadJobArtifactBlob,
   getJobDetail,
+  listDiskLeases,
   listJobs,
   listTransactions,
+  terminateDiskSlice,
   type WalletTransactionDto,
 } from '../../lib/api-client';
 import { useAuth } from '../../lib/auth-context';
-import { formatCents, formatTimestamp } from '../../lib/format';
+import { formatBytes, formatCents, formatTimestamp } from '../../lib/format';
 
 export default function JobsAndWalletPage(): React.JSX.Element {
   const { user, accessToken, wallet, refreshWallet } = useAuth();
   const [jobs, setJobs] = useState<JobDto[]>([]);
+  const [diskLeases, setDiskLeases] = useState<DiskSliceLeaseDto[]>([]);
   const [selectedJob, setSelectedJob] = useState<JobDetailDto | null>(null);
   const [transactions, setTransactions] = useState<WalletTransactionDto[]>([]);
   const [depositDollars, setDepositDollars] = useState('25.00');
@@ -35,11 +38,13 @@ export default function JobsAndWalletPage(): React.JSX.Element {
     setLoading(true);
     setError(null);
     try {
-      const [jobRows, txRows] = await Promise.all([
+      const [jobRows, leaseRows, txRows] = await Promise.all([
         listJobs(accessToken),
+        listDiskLeases(accessToken),
         listTransactions(accessToken),
       ]);
       setJobs(jobRows);
+      setDiskLeases(leaseRows);
       setTransactions(txRows);
       await refreshWallet();
       if (selectedJob) {
@@ -81,6 +86,19 @@ export default function JobsAndWalletPage(): React.JSX.Element {
       await loadDashboard();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Could not cancel job');
+    }
+  }
+
+  async function handleTerminateDiskLease(leaseId: string): Promise<void> {
+    if (!accessToken) {
+      return;
+    }
+    setError(null);
+    try {
+      await terminateDiskSlice(accessToken, leaseId);
+      await loadDashboard();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Could not terminate disk lease');
     }
   }
 
@@ -207,6 +225,66 @@ export default function JobsAndWalletPage(): React.JSX.Element {
       </section>
 
       <section className="space-y-3">
+        <h2 className="text-lg font-semibold text-white">Disk Slice Leases</h2>
+        {diskLeases.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-700 bg-surface-900/60 p-8 text-center text-sm text-slate-400">
+            No disk slices leased yet. Browse the{' '}
+            <Link href="/" className="text-emerald-400 underline">
+              Marketplace
+            </Link>{' '}
+            to provision an ext4 SFTP slice.
+          </div>
+        ) : (
+          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-surface-900">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-800 text-slate-400">
+                <tr>
+                  <th className="px-4 py-3">Lease ID</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Usage / Quota</th>
+                  <th className="px-4 py-3">SFTP Endpoint (WireGuard)</th>
+                  <th className="px-4 py-3">Held / Charged</th>
+                  <th className="px-4 py-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70 font-mono">
+                {diskLeases.map((lease) => (
+                  <tr key={lease.id} className="text-slate-200">
+                    <td className="px-4 py-3">{lease.id.slice(0, 8)}</td>
+                    <td className="px-4 py-3">
+                      <StatusBadge status={lease.status} />
+                    </td>
+                    <td className="px-4 py-3">
+                      {formatBytes(lease.usedBytes)} / {formatBytes(lease.quotaBytes)}
+                    </td>
+                    <td className="px-4 py-3 text-emerald-300">
+                      {lease.sftpHost && lease.sftpPort && lease.sftpUsername
+                        ? `sftp -P ${lease.sftpPort} ${lease.sftpUsername}@${lease.sftpHost}`
+                        : 'Pending provider mount'}
+                    </td>
+                    <td className="px-4 py-3">
+                      {formatCents(lease.heldAmountCents)} / {formatCents(lease.grossAmountCents)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-sans">
+                      {(lease.status === 'PROVISIONING' || lease.status === 'ACTIVE') && (
+                        <button
+                          type="button"
+                          onClick={() => void handleTerminateDiskLease(lease.id)}
+                          className="rounded border border-rose-500/40 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/10"
+                        >
+                          Terminate
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <section className="space-y-3">
         <h2 className="text-lg font-semibold text-white">Submitted Jobs</h2>
         {loading ? (
           <div className="h-32 animate-pulse rounded-xl border border-slate-800 bg-surface-900" />
@@ -323,6 +401,33 @@ export default function JobsAndWalletPage(): React.JSX.Element {
               </div>
             </div>
           )}
+
+          <div className="space-y-1">
+            <p className="text-xs font-medium text-slate-300">
+              Runtime &amp; Integrity ({selectedJob.jobType})
+            </p>
+            <div className="rounded-lg border border-slate-800 bg-surface-950 p-3 font-mono text-xs text-slate-300">
+              <p>
+                Egress:{' '}
+                {selectedJob.egressAllowlist.length === 0
+                  ? 'DENY ALL'
+                  : `ALLOWLIST (${selectedJob.egressAllowlist.join(', ')})`}
+                {' · '}
+                Redundancy: {selectedJob.redundancyCount}x
+              </p>
+              {selectedJob.verifiedOutputSha256 && (
+                <p className="mt-1 text-emerald-300">
+                  Verified SHA-256: {selectedJob.verifiedOutputSha256}
+                </p>
+              )}
+              {selectedJob.assignments.map((a) => (
+                <p key={a.id} className="mt-1 text-slate-400">
+                  Assignment #{a.fencingToken}: {a.status} · runtime={a.runtimeUsed ?? 'pending'}
+                  {a.outputSha256 ? ` · sha256=${a.outputSha256.slice(0, 12)}...` : ''}
+                </p>
+              ))}
+            </div>
+          </div>
 
           <div className="space-y-1">
             <p className="text-xs font-medium text-slate-300">Execution Output / Logs</p>
