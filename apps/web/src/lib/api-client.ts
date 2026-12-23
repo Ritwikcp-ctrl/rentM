@@ -3,6 +3,8 @@ import type {
   ApiSuccessBody,
   AuthTokenResponseDto,
   AuthUserDto,
+  DiskOfferDto,
+  DiskSliceLeaseDto,
   ErrorCode,
   JobArtifactDto,
   JobDetailDto,
@@ -12,12 +14,16 @@ import type {
   WorkerSummaryDto,
 } from '@compute/shared-types';
 import type {
+  CreateDiskLeaseInput,
+  CreateDiskOfferInput,
   CreateJobInput,
   CreateOfferInput,
+  CreatePaymentCheckoutInput,
   CreateWorkerInput,
   DepositInput,
   LoginInput,
   RegisterInput,
+  UpdateDiskOfferInput,
   UpdateOfferInput,
   UploadArtifactInput,
 } from '@compute/validation';
@@ -26,6 +32,11 @@ export interface OfferFilters {
   minCpuCores?: number;
   minRamMb?: number;
   minGpuCount?: number;
+  maxPricePerHourCents?: number;
+}
+
+export interface DiskOfferFilters {
+  minDiskGb?: number;
   maxPricePerHourCents?: number;
 }
 
@@ -212,6 +223,24 @@ export function depositFunds(
   });
 }
 
+export function createPaymentCheckout(
+  token: string,
+  input: CreatePaymentCheckoutInput,
+  baseUrl?: string,
+): Promise<{ checkoutId: string; provider: string; amountCents: number; checkoutUrl: string }> {
+  return apiRequest<{
+    checkoutId: string;
+    provider: string;
+    amountCents: number;
+    checkoutUrl: string;
+  }>('/api/v1/wallet/checkout', {
+    method: 'POST',
+    token,
+    body: input,
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+  });
+}
+
 export function listTransactions(
   token: string,
   baseUrl?: string,
@@ -289,4 +318,88 @@ export async function downloadJobArtifactBlob(
     throw new ApiClientError(res.status, 'INTERNAL_ERROR', 'Failed to download artifact');
   }
   return res.blob();
+}
+
+export function listDiskOffers(
+  filters: DiskOfferFilters = {},
+  baseUrl?: string,
+): Promise<DiskOfferDto[]> {
+  const params = new URLSearchParams();
+  if (filters.minDiskGb !== undefined) {
+    params.set('minDiskGb', String(filters.minDiskGb));
+  }
+  if (filters.maxPricePerHourCents !== undefined) {
+    params.set('maxPricePerHourCents', String(filters.maxPricePerHourCents));
+  }
+  const query = params.toString();
+  const path = query ? `/api/v1/disk/offers?${query}` : '/api/v1/disk/offers';
+  return apiRequest<DiskOfferDto[]>(path, {
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+  });
+}
+
+export function listMyDiskOffers(token: string, baseUrl?: string): Promise<DiskOfferDto[]> {
+  return apiRequest<DiskOfferDto[]>('/api/v1/disk/offers/mine', {
+    token,
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+  });
+}
+
+export function createDiskOffer(
+  token: string,
+  input: CreateDiskOfferInput,
+  baseUrl?: string,
+): Promise<DiskOfferDto> {
+  return apiRequest<DiskOfferDto>('/api/v1/disk/offers', {
+    method: 'POST',
+    token,
+    body: input,
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+  });
+}
+
+export function updateDiskOffer(
+  token: string,
+  offerId: string,
+  input: UpdateDiskOfferInput,
+  baseUrl?: string,
+): Promise<DiskOfferDto> {
+  return apiRequest<DiskOfferDto>(`/api/v1/disk/offers/${offerId}`, {
+    method: 'PATCH',
+    token,
+    body: input,
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+  });
+}
+
+export function rentDiskSlice(
+  token: string,
+  input: CreateDiskLeaseInput,
+  baseUrl?: string,
+): Promise<DiskSliceLeaseDto> {
+  return apiRequest<DiskSliceLeaseDto>('/api/v1/disk/leases', {
+    method: 'POST',
+    token,
+    body: input,
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+  });
+}
+
+export function listDiskLeases(token: string, baseUrl?: string): Promise<DiskSliceLeaseDto[]> {
+  return apiRequest<DiskSliceLeaseDto[]>('/api/v1/disk/leases', {
+    token,
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+  });
+}
+
+export function terminateDiskSlice(
+  token: string,
+  leaseId: string,
+  baseUrl?: string,
+): Promise<DiskSliceLeaseDto> {
+  return apiRequest<DiskSliceLeaseDto>(`/api/v1/disk/leases/${leaseId}/terminate`, {
+    method: 'POST',
+    token,
+    ...(baseUrl !== undefined ? { baseUrl } : {}),
+  });
 }

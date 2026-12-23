@@ -21,6 +21,26 @@ export function formatRamMb(ramMb: number): string {
 }
 
 /**
+ * Format raw byte counts (string or number) into human-readable B / KB / MB / GB.
+ */
+export function formatBytes(bytes: string | number): string {
+  const value = typeof bytes === 'string' ? Number(bytes) : bytes;
+  if (!Number.isFinite(value) || value < 0) {
+    return '0 B';
+  }
+  if (value >= 1024 ** 3) {
+    return `${(value / 1024 ** 3).toFixed(2)} GB`;
+  }
+  if (value >= 1024 ** 2) {
+    return `${(value / 1024 ** 2).toFixed(1)} MB`;
+  }
+  if (value >= 1024) {
+    return `${(value / 1024).toFixed(1)} KB`;
+  }
+  return `${Math.round(value)} B`;
+}
+
+/**
  * Format an ISO timestamp for compact UI display.
  */
 export function formatTimestamp(iso: string | null): string {
