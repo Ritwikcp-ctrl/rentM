@@ -4,7 +4,29 @@ import { WorkerAgent } from './worker.js';
 export { WorkerAgent } from './worker.js';
 export { loadAgentConfig } from './config.js';
 export { executeJobCommand } from './executor.js';
-export { collectHardwareSpec, collectHostMetadata } from './hardware.js';
+export {
+  applyCgroupV2ControlFiles,
+  buildCgroupV2Limits,
+  buildDockerRunscArgs,
+  buildEgressPolicyPlan,
+  computeDeterministicOutputSha256,
+  DockerGvisorRunner,
+  executeBatchContainerJob,
+  isEgressHostPermitted,
+  type BatchExecutionResult,
+  type BatchJobRequest,
+  type CgroupV2Limits,
+  type ContainerCommandRunner,
+  type EgressPolicyPlan,
+} from './container-executor.js';
+export { collectHardwareSpec, collectHostMetadata, probeGvisorRuntime } from './hardware.js';
+export {
+  DiskSliceManager,
+  LinuxDiskSliceDriver,
+  probeWireGuardInterface,
+  type DiskSliceSystemDriver,
+  type ProvisionedDiskSlice,
+} from './disk-slice.js';
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
@@ -13,6 +35,7 @@ async function main(): Promise<void> {
 
   if (argv.includes('--once')) {
     await agent.heartbeatOnce();
+    await agent.syncDiskSlicesOnce();
     const jobId = await agent.pollAndExecuteOnce();
     console.log(jobId ? `Processed job ${jobId}` : 'No queued jobs available');
     return;
@@ -22,8 +45,7 @@ async function main(): Promise<void> {
 
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}, stopping @compute/agent...`);
-    agent.stop();
-    process.exit(0);
+    void agent.stop().finally(() => process.exit(0));
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));

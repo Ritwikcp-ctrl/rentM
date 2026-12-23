@@ -1,8 +1,10 @@
 import type {
   ApiErrorBody,
   ApiSuccessBody,
+  DiskSliceLeaseDto,
   JobArtifactDto,
   JobDto,
+  PendingDiskSliceCommandDto,
   WorkerSummaryDto,
 } from '@compute/shared-types';
 import type { DeviceCredentials } from './credentials.js';
@@ -87,6 +89,7 @@ export function sendHeartbeat(
   status: 'ONLINE' | 'BUSY' | 'DRAINING',
   agentVersion: string,
   hardware?: HardwareCapabilities,
+  wireguard?: { wgPublicKey?: string; wgTunnelIp?: string },
 ): Promise<WorkerSummaryDto> {
   return agentRequest<WorkerSummaryDto>(baseUrl, '/api/v1/workers/heartbeat', {
     credentials,
@@ -94,6 +97,8 @@ export function sendHeartbeat(
       status,
       agentVersion,
       ...(hardware !== undefined ? { hardware } : {}),
+      ...(wireguard?.wgPublicKey ? { wgPublicKey: wireguard.wgPublicKey } : {}),
+      ...(wireguard?.wgTunnelIp ? { wgTunnelIp: wireguard.wgTunnelIp } : {}),
     },
   });
 }
@@ -166,6 +171,8 @@ export function reportJobCompletion(
     succeeded: boolean;
     exitCode: number;
     billableSeconds: number;
+    outputSha256?: string;
+    runtimeUsed?: string;
     outputSummary?: string;
     errorMessage?: string;
   },
@@ -174,4 +181,73 @@ export function reportJobCompletion(
     credentials,
     body: payload,
   });
+}
+
+export function fetchPendingDiskSlices(
+  baseUrl: string,
+  credentials: DeviceCredentials,
+): Promise<PendingDiskSliceCommandDto[]> {
+  return agentRequest<PendingDiskSliceCommandDto[]>(
+    baseUrl,
+    '/api/v1/disk/leases/worker/pending',
+    {
+      method: 'GET',
+      credentials,
+    },
+  );
+}
+
+export function reportDiskSliceProvisioned(
+  baseUrl: string,
+  credentials: DeviceCredentials,
+  leaseId: string,
+  payload: {
+    succeeded: boolean;
+    sftpHost?: string;
+    sftpPort?: number;
+    sftpUsername?: string;
+    sftpRemotePath?: string;
+    loopbackPath?: string;
+    mountPath?: string;
+    quotaBytes?: string;
+    usedBytes?: string;
+    errorMessage?: string;
+  },
+): Promise<DiskSliceLeaseDto> {
+  return agentRequest<DiskSliceLeaseDto>(
+    baseUrl,
+    `/api/v1/disk/leases/${leaseId}/provisioned`,
+    {
+      credentials,
+      body: payload,
+    },
+  );
+}
+
+export function reportDiskSliceUsage(
+  baseUrl: string,
+  credentials: DeviceCredentials,
+  leaseId: string,
+  payload: { usedBytes: string; quotaBytes?: string },
+): Promise<DiskSliceLeaseDto> {
+  return agentRequest<DiskSliceLeaseDto>(baseUrl, `/api/v1/disk/leases/${leaseId}/usage`, {
+    credentials,
+    body: payload,
+  });
+}
+
+export function reportDiskSliceReleased(
+  baseUrl: string,
+  credentials: DeviceCredentials,
+  leaseId: string,
+  payload: { succeeded: boolean; errorMessage?: string },
+): Promise<DiskSliceLeaseDto> {
+  return agentRequest<DiskSliceLeaseDto>(
+    baseUrl,
+    `/api/v1/disk/leases/${leaseId}/released`,
+    {
+      credentials,
+      body: payload,
+    },
+  );
 }

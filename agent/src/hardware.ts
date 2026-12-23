@@ -71,6 +71,22 @@ export function collectHostMetadata(): HostMetadata {
   };
 }
 
+export function probeGvisorRuntime(): { supportsGvisor: boolean; version?: string } {
+  try {
+    const out = execFileSync('runsc', ['--version'], {
+      timeout: 1500,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return {
+      supportsGvisor: true,
+      ...(out.length > 0 ? { version: out.split(/\r?\n/)[0] } : {}),
+    };
+  } catch {
+    return { supportsGvisor: false };
+  }
+}
+
 /**
  * Probe local CPU, RAM, disk, and GPU availability for periodic heartbeat inventory updates.
  */
@@ -96,6 +112,7 @@ export function collectHardwareSpec(diskPath = '/'): HardwareCapabilities {
   }
 
   const gpu = probeNvidiaGpus();
+  const gvisor = probeGvisorRuntime();
 
   return hardwareSpecInputSchema.parse({
     cpuModel,
@@ -108,7 +125,10 @@ export function collectHardwareSpec(diskPath = '/'): HardwareCapabilities {
     gpuCount: gpu.gpuCount,
     ...(gpu.gpuModel !== undefined ? { gpuModel: gpu.gpuModel } : {}),
     ...(gpu.gpuVramMb !== undefined ? { gpuVramMb: gpu.gpuVramMb } : {}),
-    runtimeVersion: `node-${process.version}`,
+    runtimeVersion: gvisor.supportsGvisor
+      ? gvisor.version ?? 'runsc'
+      : `node-${process.version}`,
+    supportsGvisor: gvisor.supportsGvisor,
     supportsNvidiaRuntime: gpu.supportsNvidiaRuntime,
   });
 }
