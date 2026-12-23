@@ -3,4 +3,7 @@
 **File:** [`apps/web/src/components/StatusBadge.tsx`](../../../../../../apps/web/src/components/StatusBadge.tsx)
 
 ## Purpose
-Renders color-coded status pills for worker, offer, job, and transaction states (`ONLINE`, `ACTIVE`, `QUEUED`, `COMPLETED`, `FAILED`, etc.).
+Renders color-coded monospace status pills for workers, offers, jobs, artifacts, and disk-slice leases (`PROVISIONING`, `ACTIVE`, `RELEASING`, `TERMINATED`, `FAILED`).
+
+## Further Learning (Docs & Video)
+- **Tailwind CSS Utility Colors & Badges**: https://tailwindcss.com/docs/customizing-colors

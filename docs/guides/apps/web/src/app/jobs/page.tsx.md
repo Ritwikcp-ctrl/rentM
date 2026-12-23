@@ -1,6 +1,13 @@
 # `apps/web/src/app/jobs/page.tsx` Guide
 
-**File:** [`apps/web/src/app/jobs/page.tsx`](../../../../../../../apps/web/src/app/jobs/page.tsx)
+**File:** [`apps/web/src/app/jobs/page.tsx`](../../../../../../apps/web/src/app/jobs/page.tsx)
 
 ## Purpose
-Consumer dashboard displaying available/held wallet balances, wallet deposit form, submitted jobs table with cancellation for `QUEUED` jobs, expandable job details (billing breakdown, stdout/stderr logs, and downloadable `INPUT`/`OUTPUT`/`LOG` artifacts), and ledger transaction history.
+The **Consumer Dashboard** (`/jobs`) for wallet management, **Disk Slice Leases**, and **Submitted Jobs**:
+- Displays available balance, escrow-held funds, and wallet top-up form.
+- **Disk Slice Leases Table**: Shows lease status (`PROVISIONING`, `ACTIVE`, `RELEASING`, `TERMINATED`), live `usedBytes / quotaBytes`, copyable WireGuard SFTP command (`sftp -P <port> <user>@<wgTunnelIp>`), held/charged amounts, and a `Terminate` action.
+- **Submitted Jobs & Ledger Transactions**: Inspects job exit codes, execution logs, downloadable artifacts, and double-entry wallet transactions.
+
+## Further Learning (Docs & Video)
+- **OpenSSH `sftp` Client Usage**: https://man7.org/linux/man-pages/man1/sftp.1.html
+- **Next.js Client State & Blob Downloads**: https://developer.mozilla.org/en-US/docs/Web/API/URL/createObjectURL_static
