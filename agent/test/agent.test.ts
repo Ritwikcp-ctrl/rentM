@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { hardwareSpecInputSchema } from '@compute/validation';
+import {
+  applyCgroupV2ControlFiles,
+  buildCgroupV2Limits,
+  buildDockerRunscArgs,
+  buildEgressPolicyPlan,
+  executeBatchContainerJob,
+  isEgressHostPermitted,
+  type ContainerCommandRunner,
+} from '../src/container-executor.js';
 import { loadCredentials, saveCredentials } from '../src/credentials.js';
+import {
+  DiskSliceManager,
+  LinuxDiskSliceDriver,
+  type DiskSliceSystemDriver,
+} from '../src/disk-slice.js';
 import { executeJobCommand } from '../src/executor.js';
 import { collectHardwareSpec, parseNvidiaSmiOutput } from '../src/hardware.js';
 import { WorkerAgent } from '../src/worker.js';
@@ -171,10 +186,15 @@ describe('@compute/agent unit & runtime checks', () => {
         apiBaseUrl: 'http://127.0.0.1:4000',
         credentialsPath: credsPath,
         workDir,
+        diskSlicesDir: path.join(dir, 'slices'),
         heartbeatIntervalSec: 15,
         pollIntervalSec: 5,
         enrollmentToken: 'tok-abc-123456789012345',
         agentVersion: '0.1.0',
+        wgInterface: 'wg0',
+        sftpBindHost: '127.0.0.1',
+        sftpPortBase: 22200,
+        executionMode: 'local',
       });
 
       await agent.heartbeatOnce();
@@ -193,5 +213,319 @@ describe('@compute/agent unit & runtime checks', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('allocates and formats an ext4 loopback file with fallocate + mkfs.ext4 and serves consumer-only SFTP via sshd', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'compute-agent-sftp-'));
+    tempDirs.push(dir);
+
+    // 1. Real fallocate + mkfs.ext4 on a small 4 MB sparse image
+    const imgPath = path.join(dir, 'slice.img');
+    execFileSync('fallocate', ['-l', '4M', imgPath]);
+    execFileSync('/usr/sbin/mkfs.ext4', ['-F', '-m', '0', imgPath], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const imgStat = await stat(imgPath);
+    assert.equal(imgStat.size, 4 * 1024 * 1024);
+
+    // 2. Real sshd + sftp upload/download with consumer-only key & 0700 directory permissions
+    const consumerKeyPath = path.join(dir, 'consumer_ed25519');
+    const wrongKeyPath = path.join(dir, 'wrong_ed25519');
+    execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', consumerKeyPath]);
+    execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-f', wrongKeyPath]);
+    const consumerPubKey = (await readFile(`${consumerKeyPath}.pub`, 'utf8')).trim();
+
+    const realDriver = new LinuxDiskSliceDriver();
+    const unprivilegedMountDriver: DiskSliceSystemDriver = {
+      allocateAndFormatExt4: async () => {},
+      mountLoopback: async (_img, mountPath) => {
+        await mkdir(mountPath, { recursive: true });
+      },
+      unmountLoopback: async () => {},
+      measureFilesystem: (targetPath, fallback) =>
+        realDriver.measureFilesystem(targetPath, fallback),
+      startSftpServer: (params) => realDriver.startSftpServer(params),
+      stopSftpServer: (proc) => realDriver.stopSftpServer(proc),
+    };
+
+    const manager = new DiskSliceManager({
+      slicesDir: path.join(dir, 'slices'),
+      bindHost: '127.0.0.1',
+      portBase: 24500,
+      driver: unprivilegedMountDriver,
+    });
+
+    const leaseId = `lease-${randomUUID().slice(0, 8)}`;
+    const slice = await manager.provisionSlice({
+      leaseId,
+      sizeGb: 10,
+      quotaBytes: 10n * 1024n * 1024n * 1024n,
+      consumerPublicKey: consumerPubKey,
+      wgTunnelIp: '127.0.0.1',
+    });
+
+    try {
+      const dataStat = await stat(slice.dataPath);
+      assert.equal(dataStat.mode & 0o777, 0o700);
+
+      const uploadSrc = path.join(dir, 'upload.bin');
+      const downloadDst = path.join(dir, 'download.bin');
+      const payload = Buffer.from('rentm-ext4-sftp-payload-verified', 'utf8');
+      await writeFile(uploadSrc, payload);
+
+      const batchFile = path.join(dir, 'sftp.batch');
+      await writeFile(batchFile, `put ${uploadSrc} payload.bin\nget payload.bin ${downloadDst}\n`);
+
+      execFileSync(
+        'sftp',
+        [
+          '-F',
+          '/dev/null',
+          '-b',
+          batchFile,
+          '-P',
+          String(slice.sftpPort),
+          '-i',
+          consumerKeyPath,
+          '-o',
+          'StrictHostKeyChecking=no',
+          '-o',
+          'UserKnownHostsFile=/dev/null',
+          '-o',
+          'BatchMode=yes',
+          `${slice.sftpUsername}@${slice.sftpHost}`,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      const downloaded = await readFile(downloadDst);
+      assert.deepEqual(downloaded, payload);
+
+      // Unauthorized key must be rejected
+      assert.throws(() => {
+        execFileSync(
+          'sftp',
+          [
+            '-F',
+            '/dev/null',
+            '-b',
+            batchFile,
+            '-P',
+            String(slice.sftpPort),
+            '-i',
+            wrongKeyPath,
+            '-o',
+            'StrictHostKeyChecking=no',
+            '-o',
+            'UserKnownHostsFile=/dev/null',
+            '-o',
+            'BatchMode=yes',
+            `${slice.sftpUsername}@${slice.sftpHost}`,
+          ],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+      });
+    } finally {
+      await manager.releaseSlice(leaseId);
+    }
+  });
+
+  it('syncs pending disk-slice PROVISION and RELEASE commands via WorkerAgent', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'compute-agent-sync-disk-'));
+    tempDirs.push(dir);
+    const credsPath = path.join(dir, 'credentials.json');
+    await saveCredentials(credsPath, {
+      workerId: 'w-disk-1',
+      deviceId: 'dev-disk-1',
+      deviceSecret: 'sec-disk-1',
+    });
+
+    const originalFetch = globalThis.fetch;
+    const posted: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let phase: 'PROVISION' | 'RELEASE' = 'PROVISION';
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body = init?.body ? (JSON.parse(init.body as string) as Record<string, unknown>) : {};
+      if (init?.method === 'POST') {
+        posted.push({ url, body });
+      }
+
+      if (url.endsWith('/api/v1/disk/leases/worker/pending')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                leaseId: 'lease-sync-1',
+                action: phase,
+                sizeGb: 10,
+                quotaBytes: String(10 * 1024 * 1024 * 1024),
+                consumerPublicKey:
+                  'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForSyncTest user@test',
+                wgTunnelIp: '127.0.0.1',
+                expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+
+      return new Response(JSON.stringify({ data: { id: 'lease-sync-1' } }), { status: 200 });
+    }) as typeof fetch;
+
+    const fakeDriver: DiskSliceSystemDriver = {
+      allocateAndFormatExt4: async () => {},
+      mountLoopback: async (_img, mountPath) => {
+        await mkdir(mountPath, { recursive: true });
+      },
+      unmountLoopback: async () => {},
+      measureFilesystem: async (_path, quota) => ({ quotaBytes: quota, usedBytes: 1024n }),
+      startSftpServer: async () => ({ killed: false, exitCode: 0, kill: () => true }) as never,
+      stopSftpServer: async () => {},
+    };
+
+    try {
+      const agent = new WorkerAgent(
+        {
+          apiBaseUrl: 'http://127.0.0.1:4000',
+          credentialsPath: credsPath,
+          workDir: path.join(dir, 'jobs'),
+          diskSlicesDir: path.join(dir, 'slices'),
+          heartbeatIntervalSec: 15,
+          pollIntervalSec: 5,
+          agentVersion: '0.1.0',
+          wgInterface: 'wg0',
+          sftpBindHost: '127.0.0.1',
+          sftpPortBase: 24600,
+          executionMode: 'local',
+        },
+        { diskSliceDriver: fakeDriver },
+      );
+
+      const provisionedCount = await agent.syncDiskSlicesOnce();
+      assert.equal(provisionedCount, 1);
+      const provCall = posted.find((c) => c.url.endsWith('/lease-sync-1/provisioned'));
+      assert.ok(provCall);
+      assert.equal(provCall.body['succeeded'], true);
+      assert.equal(provCall.body['sftpHost'], '127.0.0.1');
+
+      phase = 'RELEASE';
+      const releasedCount = await agent.syncDiskSlicesOnce();
+      assert.equal(releasedCount, 1);
+      const relCall = posted.find((c) => c.url.endsWith('/lease-sync-1/released'));
+      assert.ok(relCall);
+      assert.equal(relCall.body['succeeded'], true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('writes cgroup v2 limits, enforces runsc (no runc fallback), blocks non-allowlisted egress, and produces deterministic hashes', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'compute-agent-gvisor-'));
+    tempDirs.push(dir);
+    const cgroupRoot = path.join(dir, 'cgroup');
+    const workDir = path.join(dir, 'jobs');
+
+    // 1. Cgroup v2 control file generation
+    const limits = buildCgroupV2Limits({
+      cpuCoresLimit: 2,
+      ramMbLimit: 512,
+      pidsLimit: 64,
+      ioMaxBps: 10_485_760,
+    });
+    const jobCgDir = path.join(cgroupRoot, 'job-cg-1');
+    await applyCgroupV2ControlFiles(jobCgDir, limits);
+    assert.equal((await readFile(path.join(jobCgDir, 'memory.max'), 'utf8')).trim(), String(512 * 1024 * 1024));
+    assert.equal((await readFile(path.join(jobCgDir, 'memory.swap.max'), 'utf8')).trim(), '0');
+    assert.equal((await readFile(path.join(jobCgDir, 'cpu.max'), 'utf8')).trim(), '200000 100000');
+    assert.equal((await readFile(path.join(jobCgDir, 'pids.max'), 'utf8')).trim(), '64');
+    assert.equal((await readFile(path.join(jobCgDir, 'io.max'), 'utf8')).trim(), '8:0 rbps=10485760 wbps=10485760');
+
+    // 2. Egress deny-by-default vs allowlist
+    const denyPolicy = buildEgressPolicyPlan('OFFLINE_BATCH', ['evil.example.com']);
+    assert.equal(denyPolicy.mode, 'DENY_ALL');
+    assert.equal(denyPolicy.dockerNetwork, 'none');
+    assert.equal(isEgressHostPermitted(denyPolicy, 'evil.example.com'), false);
+
+    const allowPolicy = buildEgressPolicyPlan('ARTIFACT_PIPELINE', ['artifacts.internal']);
+    assert.equal(allowPolicy.mode, 'ALLOWLIST');
+    assert.equal(isEgressHostPermitted(allowPolicy, 'artifacts.internal'), true);
+    assert.equal(isEgressHostPermitted(allowPolicy, 'blocked.external.test'), false);
+
+    // 3. Refuses plain runc fallback when runsc is unavailable
+    const noGvisorRunner: ContainerCommandRunner = {
+      checkGvisorAvailable: () => false,
+      runContainer: async () => {
+        throw new Error('Should never execute without runsc');
+      },
+    };
+    const refused = await executeBatchContainerJob(
+      {
+        jobId: 'job-no-runsc',
+        jobType: 'DETERMINISTIC_COMPUTE',
+        imageRef: 'alpine:3.20',
+        command: ['echo', 'hi'],
+        egressAllowlist: [],
+        inputArtifactUris: [],
+        outputArtifactUris: [],
+        cpuCoresLimit: 1,
+        ramMbLimit: 256,
+        pidsLimit: 32,
+        timeoutSec: 30,
+        workDir,
+      },
+      noGvisorRunner,
+    );
+    assert.equal(refused.succeeded, false);
+    assert.match(refused.errorMessage ?? '', /runsc/i);
+
+    // 4. Executes with --runtime=runsc, deterministic SHA-256 across two runs
+    let capturedArgs: string[] = [];
+    const mockRunscRunner: ContainerCommandRunner = {
+      checkGvisorAvailable: () => true,
+      runContainer: async ({ args }) => {
+        capturedArgs = args;
+        return { exitCode: 0, stdout: 'deterministic-42', stderr: '', timedOut: false };
+      },
+    };
+    const req = {
+      jobId: 'job-runsc-1',
+      jobType: 'DETERMINISTIC_COMPUTE',
+      imageRef: 'alpine:3.20',
+      command: ['echo', 'deterministic-42'],
+      egressAllowlist: [],
+      inputArtifactUris: [],
+      outputArtifactUris: [],
+      cpuCoresLimit: 2,
+      ramMbLimit: 512,
+      pidsLimit: 64,
+      timeoutSec: 30,
+      workDir,
+      cgroupRootDir: cgroupRoot,
+    };
+    const run1 = await executeBatchContainerJob(req, mockRunscRunner);
+    const run2 = await executeBatchContainerJob({ ...req, jobId: 'job-runsc-2' }, mockRunscRunner);
+
+    assert.equal(run1.succeeded, true);
+    assert.equal(run1.runtimeUsed, 'runsc');
+    assert.equal(run1.outputSha256, run2.outputSha256);
+    assert.ok(capturedArgs.includes('--runtime=runsc'));
+    assert.ok(capturedArgs.includes('--network'));
+    assert.ok(capturedArgs.includes('none'));
+    assert.equal(
+      buildDockerRunscArgs({
+        jobId: 'x',
+        imageRef: 'alpine:3.20',
+        command: ['id'],
+        ramMbLimit: 256,
+        cpuCoresLimit: 1,
+        pidsLimit: 32,
+        egressPolicy: denyPolicy,
+        inDir: '/in',
+        outDir: '/out',
+      }).includes('--runtime=runsc'),
+      true,
+    );
   });
 });
