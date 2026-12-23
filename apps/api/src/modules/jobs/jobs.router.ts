@@ -25,18 +25,51 @@ import { requireAuth, requireDeviceAuth } from '../../middleware/auth.js';
 const PLATFORM_FEE_BPS = 1000n; // 10%
 const BPS_DENOMINATOR = 10_000n;
 
+function toStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : [];
+}
+
+function validateEgressAllowlistForJobType(jobType: string, allowlist: string[]): void {
+  for (const entry of allowlist) {
+    if (entry === '*' || entry === '0.0.0.0/0' || entry === '::/0') {
+      throw new AppError(400, 'VALIDATION_ERROR', 'Wildcard egress allowlist entries are forbidden');
+    }
+  }
+  if (
+    (jobType === 'OFFLINE_BATCH' || jobType === 'DETERMINISTIC_COMPUTE') &&
+    allowlist.length > 0
+  ) {
+    throw new AppError(
+      400,
+      'VALIDATION_ERROR',
+      `Job type ${jobType} requires strict deny-all egress (empty allowlist)`,
+    );
+  }
+}
+
 function toJobDto(job: {
   id: string;
   consumerId: string;
   offerId: string | null;
   status: JobStatus;
+  jobType: string;
   imageRef: string;
   command: unknown;
+  egressAllowlist: unknown;
+  inputArtifactUris: unknown;
+  outputArtifactUris: unknown;
   cpuCoresLimit: number;
   ramMbLimit: number;
   diskGbLimit: number;
+  pidsLimit: number;
+  ioMaxBps: number | null;
   gpuCountLimit: number;
   timeoutSec: number;
+  deterministic: boolean;
+  redundancyCount: number;
+  verifiedOutputSha256: string | null;
   maxBudgetCents: bigint;
   exitCode: number | null;
   outputSummary: string | null;
@@ -45,21 +78,27 @@ function toJobDto(job: {
   startedAt: Date | null;
   finishedAt: Date | null;
 }): JobDto {
-  const command = Array.isArray(job.command)
-    ? job.command.filter((item): item is string => typeof item === 'string')
-    : [];
   return {
     id: job.id,
     consumerId: job.consumerId,
     offerId: job.offerId,
     status: job.status,
+    jobType: job.jobType,
     imageRef: job.imageRef,
-    command,
+    command: toStringArray(job.command),
+    egressAllowlist: toStringArray(job.egressAllowlist),
+    inputArtifactUris: toStringArray(job.inputArtifactUris),
+    outputArtifactUris: toStringArray(job.outputArtifactUris),
     cpuCoresLimit: job.cpuCoresLimit,
     ramMbLimit: job.ramMbLimit,
     diskGbLimit: job.diskGbLimit,
+    pidsLimit: job.pidsLimit,
+    ioMaxBps: job.ioMaxBps,
     gpuCountLimit: job.gpuCountLimit,
     timeoutSec: job.timeoutSec,
+    deterministic: job.deterministic,
+    redundancyCount: job.redundancyCount,
+    verifiedOutputSha256: job.verifiedOutputSha256,
     maxBudgetCents: job.maxBudgetCents.toString(),
     exitCode: job.exitCode,
     outputSummary: job.outputSummary,
@@ -163,7 +202,9 @@ export function createJobsRouter(config: AppConfig): Router {
       }
 
       const input = parseWithSchema(createJobSchema, req.body);
+      validateEgressAllowlistForJobType(input.jobType, input.egressAllowlist);
       const maxBudgetCents = BigInt(input.maxBudgetCents);
+      const redundancyCount = input.deterministic ? 2 : 1;
 
       const job = await prisma.$transaction(async (db) => {
         const consumer = await db.consumerProfile.findUnique({
@@ -183,12 +224,25 @@ export function createJobsRouter(config: AppConfig): Router {
           }
         }
 
-        const offer = await db.resourceOffer.findUnique({
-          where: { id: input.offerId },
-          include: { worker: true },
-        });
+        const offer = input.offerId
+          ? await db.resourceOffer.findUnique({
+              where: { id: input.offerId },
+              include: { worker: true },
+            })
+          : await db.resourceOffer.findFirst({
+              where: {
+                status: OfferStatus.ACTIVE,
+                worker: { status: WorkerStatus.ONLINE },
+                cpuCoresAllocated: { gte: input.cpuCoresLimit },
+                ramMbAllocated: { gte: input.ramMbLimit },
+                diskGbAllocated: { gte: input.diskGbLimit },
+              },
+              include: { worker: true },
+              orderBy: { pricePerHourCents: 'asc' },
+            });
+
         if (!offer || offer.status !== OfferStatus.ACTIVE) {
-          throw new AppError(404, 'NOT_FOUND', 'Active resource offer not found');
+          throw new AppError(404, 'NOT_FOUND', 'Active matching resource offer not found');
         }
         if (offer.worker.status !== WorkerStatus.ONLINE) {
           throw new AppError(409, 'INVALID_STATE', 'Target worker is not currently online');
@@ -224,16 +278,24 @@ export function createJobsRouter(config: AppConfig): Router {
         const createdJob = await db.job.create({
           data: {
             consumerId: consumer.id,
-            offerId: offer.id,
+            offerId: input.offerId ?? null,
             status: JobStatus.QUEUED,
+            jobType: input.jobType,
             imageRef: input.imageRef,
             command: input.command,
             ...(input.envVars !== undefined ? { envVars: input.envVars } : {}),
+            egressAllowlist: input.egressAllowlist,
+            inputArtifactUris: input.inputArtifactUris,
+            outputArtifactUris: input.outputArtifactUris,
             cpuCoresLimit: input.cpuCoresLimit,
             ramMbLimit: input.ramMbLimit,
             diskGbLimit: input.diskGbLimit,
+            pidsLimit: input.pidsLimit,
+            ...(input.ioMaxBps !== undefined ? { ioMaxBps: input.ioMaxBps } : {}),
             gpuCountLimit: input.gpuCountLimit,
             timeoutSec: input.timeoutSec,
+            deterministic: input.deterministic,
+            redundancyCount,
             maxBudgetCents,
             queuedAt: now,
             billingRecord: {
@@ -418,7 +480,7 @@ export function createJobsRouter(config: AppConfig): Router {
     }),
   );
 
-  // Authenticated worker claims the next queued job matching one of its offers.
+  // Authenticated worker claims the next eligible job (supports single-offer, auto-matched, and 2-provider deterministic jobs).
   router.post(
     '/claim',
     requireDeviceAuth,
@@ -429,18 +491,52 @@ export function createJobsRouter(config: AppConfig): Router {
       }
 
       const claimed = await prisma.$transaction(async (db) => {
-        const nextJob = await db.job.findFirst({
+        const workerOffers = await db.resourceOffer.findMany({
+          where: { workerId: device.workerId, status: OfferStatus.ACTIVE },
+        });
+        const maxCpu = workerOffers.reduce((m, o) => Math.max(m, o.cpuCoresAllocated), 0);
+        const maxRam = workerOffers.reduce((m, o) => Math.max(m, o.ramMbAllocated), 0);
+        const maxDisk = workerOffers.reduce((m, o) => Math.max(m, o.diskGbAllocated), 0);
+
+        const candidates = await db.job.findMany({
           where: {
-            status: JobStatus.QUEUED,
-            offer: { workerId: device.workerId },
+            status: { in: [JobStatus.QUEUED, JobStatus.ASSIGNED, JobStatus.RUNNING] },
+            cpuCoresLimit: { lte: maxCpu },
+            ramMbLimit: { lte: maxRam },
+            diskGbLimit: { lte: maxDisk },
           },
           orderBy: { queuedAt: 'asc' },
+          take: 25,
           include: {
+            offer: { select: { workerId: true } },
             assignments: {
               orderBy: { fencingToken: 'desc' },
-              take: 1,
             },
           },
+        });
+
+        const nextJob = candidates.find((candidate) => {
+          const activeOrDone = candidate.assignments.filter(
+            (a) =>
+              a.status === AssignmentStatus.OFFERED ||
+              a.status === AssignmentStatus.LEASED ||
+              a.status === AssignmentStatus.RUNNING ||
+              a.status === AssignmentStatus.COMPLETED,
+          );
+          if (activeOrDone.length >= candidate.redundancyCount) {
+            return false;
+          }
+          if (activeOrDone.some((a) => a.workerId === device.workerId)) {
+            return false;
+          }
+          if (
+            candidate.redundancyCount === 1 &&
+            candidate.offerId !== null &&
+            candidate.offer?.workerId !== device.workerId
+          ) {
+            return false;
+          }
+          return true;
         });
 
         if (!nextJob) {
@@ -451,12 +547,11 @@ export function createJobsRouter(config: AppConfig): Router {
         const now = new Date();
         const leaseExpiresAt = new Date(now.getTime() + (nextJob.timeoutSec + 60) * 1000);
 
-        const updatedCount = await db.job.updateMany({
-          where: { id: nextJob.id, status: JobStatus.QUEUED },
-          data: { status: JobStatus.ASSIGNED, startedAt: now },
-        });
-        if (updatedCount.count === 0) {
-          return null;
+        if (nextJob.status === JobStatus.QUEUED) {
+          await db.job.update({
+            where: { id: nextJob.id },
+            data: { status: JobStatus.ASSIGNED, startedAt: now },
+          });
         }
 
         const assignment = await db.jobAssignment.create({
@@ -472,7 +567,7 @@ export function createJobsRouter(config: AppConfig): Router {
 
         await db.worker.update({
           where: { id: device.workerId },
-          data: { status: WorkerStatus.BUSY, lastHeartbeatAt: now },
+          data: { status: WorkerStatus.BUSY, missedHeartbeats: 0, lastHeartbeatAt: now },
         });
 
         const refreshedJob = await db.job.findUniqueOrThrow({ where: { id: nextJob.id } });
@@ -551,11 +646,99 @@ export function createJobsRouter(config: AppConfig): Router {
         }
 
         const now = new Date();
+        await db.jobAssignment.update({
+          where: { id: assignment.id },
+          data: {
+            status: input.succeeded ? AssignmentStatus.COMPLETED : AssignmentStatus.FAILED,
+            completedAt: now,
+            exitCode: input.exitCode,
+            billableSeconds: input.billableSeconds,
+            ...(input.outputSha256 !== undefined ? { outputSha256: input.outputSha256 } : {}),
+            ...(input.outputSummary !== undefined ? { outputSummary: input.outputSummary } : {}),
+            ...(input.runtimeUsed !== undefined ? { runtimeUsed: input.runtimeUsed } : {}),
+            ...(input.errorMessage !== undefined ? { failureReason: input.errorMessage } : {}),
+          },
+        });
+
+        await db.worker.update({
+          where: { id: device.workerId },
+          data: { status: WorkerStatus.ONLINE, missedHeartbeats: 0, lastHeartbeatAt: now },
+        });
+
+        const redundancyCount = assignment.job.redundancyCount;
+        let finalSucceeded = input.succeeded;
+        let finalErrorMessage = input.errorMessage;
+        let verifiedOutputSha256: string | undefined;
+        let payoutAssignments: Array<{
+          providerUserId: string;
+          providerId: string;
+          billableSeconds: number;
+        }> = [
+          {
+            providerUserId: assignment.worker.provider.userId,
+            providerId: assignment.worker.providerId,
+            billableSeconds: input.billableSeconds,
+          },
+        ];
+
+        if (redundancyCount > 1 && input.succeeded) {
+          const completedPeers = await db.jobAssignment.findMany({
+            where: { jobId, status: AssignmentStatus.COMPLETED },
+            include: { worker: { include: { provider: true } } },
+            orderBy: { fencingToken: 'asc' },
+          });
+
+          if (completedPeers.length < redundancyCount) {
+            const pendingJob = await db.job.update({
+              where: { id: jobId },
+              data: { status: JobStatus.RUNNING },
+            });
+            return {
+              updatedJob: pendingJob,
+              settled: false as const,
+              grossCents: 0n,
+              platformFeeCents: 0n,
+              providerNetCents: 0n,
+              refundCents: 0n,
+            };
+          }
+
+          const first = completedPeers[0];
+          const second = completedPeers[1];
+          if (
+            !first?.outputSha256 ||
+            !second?.outputSha256 ||
+            first.outputSha256 !== second.outputSha256
+          ) {
+            finalSucceeded = false;
+            finalErrorMessage =
+              'Redundant execution output hash mismatch between providers';
+          } else {
+            verifiedOutputSha256 = first.outputSha256;
+            payoutAssignments = [
+              {
+                providerUserId: first.worker.provider.userId,
+                providerId: first.worker.providerId,
+                billableSeconds: first.billableSeconds,
+              },
+              {
+                providerUserId: second.worker.provider.userId,
+                providerId: second.worker.providerId,
+                billableSeconds: second.billableSeconds,
+              },
+            ];
+          }
+        }
+
+        const totalBillableSeconds = payoutAssignments.reduce(
+          (sum, a) => Math.max(sum, a.billableSeconds),
+          0,
+        );
         const grossCents = calculateGrossCents(
-          input.billableSeconds,
+          totalBillableSeconds,
           billing.hourlyRateCents,
           billing.heldAmountCents,
-          input.succeeded,
+          finalSucceeded,
         );
         const platformFeeCents = (grossCents * PLATFORM_FEE_BPS) / BPS_DENOMINATOR;
         const providerNetCents = grossCents - platformFeeCents;
@@ -566,13 +749,6 @@ export function createJobsRouter(config: AppConfig): Router {
           data: {
             heldCents: { decrement: billing.heldAmountCents },
             availableCents: { increment: refundCents },
-          },
-        });
-
-        const providerWallet = await db.wallet.update({
-          where: { userId: assignment.worker.provider.userId },
-          data: {
-            availableCents: { increment: providerNetCents },
           },
         });
 
@@ -602,15 +778,32 @@ export function createJobsRouter(config: AppConfig): Router {
             entryGroupId,
           });
         }
+
         if (providerNetCents > 0n) {
-          ledgerRows.push({
-            walletId: providerWallet.id,
-            accountType: LedgerAccountType.PROVIDER_PAYABLE,
-            direction: LedgerEntryDirection.CREDIT,
-            amountCents: providerNetCents,
-            entryGroupId,
-          });
+          const shareCount = BigInt(payoutAssignments.length);
+          const perProvider = providerNetCents / shareCount;
+          const remainder = providerNetCents % shareCount;
+
+          for (let i = 0; i < payoutAssignments.length; i += 1) {
+            const target = payoutAssignments[i]!;
+            const creditAmount = perProvider + (i === 0 ? remainder : 0n);
+            if (creditAmount <= 0n) {
+              continue;
+            }
+            const providerWallet = await db.wallet.update({
+              where: { userId: target.providerUserId },
+              data: { availableCents: { increment: creditAmount } },
+            });
+            ledgerRows.push({
+              walletId: providerWallet.id,
+              accountType: LedgerAccountType.PROVIDER_PAYABLE,
+              direction: LedgerEntryDirection.CREDIT,
+              amountCents: creditAmount,
+              entryGroupId,
+            });
+          }
         }
+
         if (platformFeeCents > 0n) {
           ledgerRows.push({
             walletId: null,
@@ -625,7 +818,7 @@ export function createJobsRouter(config: AppConfig): Router {
           data: {
             walletId: consumerWallet.id,
             jobId,
-            type: input.succeeded ? TransactionType.JOB_PAYMENT : TransactionType.REFUND,
+            type: finalSucceeded ? TransactionType.JOB_PAYMENT : TransactionType.REFUND,
             status: TransactionStatus.COMPLETED,
             amountCents: grossCents > 0n ? grossCents : billing.heldAmountCents,
             balanceAfterCents: consumerWallet.availableCents,
@@ -642,51 +835,47 @@ export function createJobsRouter(config: AppConfig): Router {
         await db.jobBillingRecord.update({
           where: { id: billing.id },
           data: {
-            billableSeconds: input.billableSeconds,
+            billableSeconds: totalBillableSeconds,
             grossAmountCents: grossCents,
             platformFeeCents,
             providerNetCents,
-            status: input.succeeded ? BillingStatus.SETTLED : BillingStatus.REFUNDED,
+            status: finalSucceeded ? BillingStatus.SETTLED : BillingStatus.REFUNDED,
             settledAt: now,
-          },
-        });
-
-        await db.jobAssignment.update({
-          where: { id: assignment.id },
-          data: {
-            status: input.succeeded ? AssignmentStatus.COMPLETED : AssignmentStatus.FAILED,
-            completedAt: now,
-            ...(input.errorMessage !== undefined ? { failureReason: input.errorMessage } : {}),
           },
         });
 
         const updatedJob = await db.job.update({
           where: { id: jobId },
           data: {
-            status: input.succeeded ? JobStatus.COMPLETED : JobStatus.FAILED,
-            exitCode: input.exitCode,
+            status: finalSucceeded ? JobStatus.COMPLETED : JobStatus.FAILED,
+            exitCode: finalSucceeded ? input.exitCode : input.exitCode || 1,
             finishedAt: now,
+            ...(verifiedOutputSha256 !== undefined ? { verifiedOutputSha256 } : {}),
             ...(input.outputSummary !== undefined ? { outputSummary: input.outputSummary } : {}),
-            ...(input.errorMessage !== undefined ? { errorMessage: input.errorMessage } : {}),
+            ...(finalErrorMessage !== undefined ? { errorMessage: finalErrorMessage } : {}),
           },
         });
 
-        await db.worker.update({
-          where: { id: device.workerId },
-          data: { status: WorkerStatus.ONLINE, lastHeartbeatAt: now },
-        });
-
-        if (input.succeeded) {
-          await db.providerProfile.update({
-            where: { id: assignment.worker.providerId },
-            data: { totalJobsCompleted: { increment: 1 } },
-          });
+        if (finalSucceeded) {
+          for (const target of payoutAssignments) {
+            await db.providerProfile.update({
+              where: { id: target.providerId },
+              data: { totalJobsCompleted: { increment: 1 } },
+            });
+          }
         }
 
-        return { updatedJob, grossCents, platformFeeCents, providerNetCents, refundCents };
+        return {
+          updatedJob,
+          settled: true as const,
+          grossCents,
+          platformFeeCents,
+          providerNetCents,
+          refundCents,
+        };
       });
 
-      const logContent = input.outputSummary ?? input.errorMessage;
+      const logContent = input.outputSummary ?? completed.updatedJob.errorMessage ?? input.errorMessage;
       if (logContent && logContent.length > 0) {
         await persistArtifact({
           artifactsDir: config.artifactsDir,
@@ -701,12 +890,14 @@ export function createJobsRouter(config: AppConfig): Router {
       res.status(200).json({
         data: {
           job: toJobDto(completed.updatedJob),
-          settlement: {
-            grossAmountCents: completed.grossCents.toString(),
-            platformFeeCents: completed.platformFeeCents.toString(),
-            providerNetCents: completed.providerNetCents.toString(),
-            refundCents: completed.refundCents.toString(),
-          },
+          settlement: completed.settled
+            ? {
+                grossAmountCents: completed.grossCents.toString(),
+                platformFeeCents: completed.platformFeeCents.toString(),
+                providerNetCents: completed.providerNetCents.toString(),
+                refundCents: completed.refundCents.toString(),
+              }
+            : null,
         },
       });
     }),
@@ -903,6 +1094,8 @@ export function createJobsRouter(config: AppConfig): Router {
           fencingToken: a.fencingToken,
           status: a.status,
           leaseExpiresAt: a.leaseExpiresAt.toISOString(),
+          outputSha256: a.outputSha256,
+          runtimeUsed: a.runtimeUsed,
         })),
         billing: job.billingRecord
           ? {
