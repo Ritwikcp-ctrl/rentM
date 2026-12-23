@@ -6,9 +6,11 @@ export interface AppConfig {
   jwtAccessTtl: string;
   jwtRefreshSecret: string;
   jwtRefreshTtl: string;
+  paymentWebhookSecret: string;
   artifactsDir: string;
   workerHeartbeatIntervalSec: number;
   workerOfflineThresholdSec: number;
+  maxMissedHeartbeats: number;
 }
 
 function readInt(name: string, fallback: number): number {
@@ -34,8 +36,11 @@ export function loadConfig(): AppConfig {
     jwtRefreshSecret:
       process.env['JWT_REFRESH_SECRET'] ?? 'dev-change-me-refresh-secret-min-32-chars',
     jwtRefreshTtl: process.env['JWT_REFRESH_TTL'] ?? '7d',
+    paymentWebhookSecret:
+      process.env['PAYMENT_WEBHOOK_SECRET'] ?? 'dev-payment-webhook-secret-min-32-chars',
     artifactsDir: process.env['ARTIFACTS_DIR'] ?? './storage',
     workerHeartbeatIntervalSec: readInt('WORKER_HEARTBEAT_INTERVAL_SEC', 15),
     workerOfflineThresholdSec: readInt('WORKER_OFFLINE_THRESHOLD_SEC', 45),
+    maxMissedHeartbeats: readInt('MAX_MISSED_HEARTBEATS', 3),
   };
 }

@@ -6,6 +6,7 @@ import { loadConfig, type AppConfig } from './config/env.js';
 import { asyncHandler, errorMiddleware } from './lib/errors.js';
 import { createAuthRouter } from './modules/auth/auth.router.js';
 import { createBillingRouter } from './modules/billing/billing.router.js';
+import { createDiskSlicesRouter } from './modules/disk-slices/disk-slices.router.js';
 import { createJobsRouter } from './modules/jobs/jobs.router.js';
 import { createResourcesRouter } from './modules/resources/resources.router.js';
 import { createWorkersRouter } from './modules/workers/workers.router.js';
@@ -34,6 +35,7 @@ export function createApp(customConfig?: AppConfig): Express {
   app.use('/api/v1/offers', createResourcesRouter(config));
   app.use('/api/v1/wallet', createBillingRouter(config));
   app.use('/api/v1/jobs', createJobsRouter(config));
+  app.use('/api/v1/disk', createDiskSlicesRouter(config));
 
   app.use(errorMiddleware);
 

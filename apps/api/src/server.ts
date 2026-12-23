@@ -12,7 +12,12 @@ const server = app.listen(config.port, '127.0.0.1', () => {
 });
 
 const reaperTimer = setInterval(() => {
-  void reapStaleWorkersAndLeases(config.workerOfflineThresholdSec).catch((err) => {
+  void reapStaleWorkersAndLeases(
+    config.workerOfflineThresholdSec,
+    new Date(),
+    config.workerHeartbeatIntervalSec,
+    config.maxMissedHeartbeats,
+  ).catch((err) => {
     console.error('Heartbeat reaper tick failed:', err);
   });
 }, config.workerHeartbeatIntervalSec * 1000);
