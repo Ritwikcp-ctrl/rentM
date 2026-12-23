@@ -3,4 +3,8 @@
 **File:** [`agent/src/hardware.ts`](../../../../agent/src/hardware.ts)
 
 ## Purpose
-Probes local CPU cores/threads, RAM, disk capacity (`statfsSync`), NVIDIA GPUs via `nvidia-smi` (`probeNvidiaGpus` / `parseNvidiaSmiOutput`), and OS/arch metadata, validating payloads with `hardwareSpecInputSchema`.
+Collects host CPU, RAM, disk, and runtime capabilities (`probeGvisorRuntime`, `collectHardwareSpec`, `collectHostMetadata`) sent on worker enrollment and periodic heartbeats. Reports `supportsGvisor` and `runtimeVersion` (`runsc` when installed) so the control plane knows which workers can execute gVisor-isolated batch jobs.
+
+## Further Learning (Docs & Video)
+- **Node.js `os` & `fs.statfsSync` APIs**: https://nodejs.org/api/os.html
+- **gVisor `runsc` CLI Reference**: https://gvisor.dev/docs/user_guide/runsc/
